@@ -1,0 +1,1569 @@
+"""Personal Tracker - projects, books, courses, surahs and screen (TV / anime).
+Data is stored in the database data/tracker.db, with an optional identical copy in a folder of your
+choice (e.g. Google Drive). See storage.py."""
+from __future__ import annotations
+
+import os
+import sys
+from datetime import date
+
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QPainter, QPainterPath,
+                           QPixmap)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QCompleter, QDialog,
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
+                               QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+                               QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+                               QSpinBox, QVBoxLayout, QWidget)
+
+import surahs
+from storage import DB_NAME, Item, Store, Task, db_summary
+
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+DATA_FILE = os.path.join(APP_DIR, "data", DB_NAME)
+
+# ---------------------------------------------------------------- palette (VS Code Dark+)
+BG = "#1E1E1E"
+SIDEBAR = "#252526"
+CARD = "#252526"
+CARD_BORDER = "#2F2F31"
+HOVER = "#2A2D2E"
+INPUT = "#313131"
+LINE = "#3C3C3C"
+TEXT = "#CCCCCC"
+TEXT_BRIGHT = "#E7E7E7"
+MUTED = "#8B8B8B"
+ACCENT = "#0E639C"
+ACCENT_HOVER = "#1177BB"
+FOCUS = "#007FD4"
+TRACK = "#333333"
+GREEN = "#89D185"
+RED = "#F14C4C"
+TYPE_COLOR = {"Project": "#3794FF", "Book": "#4EC9B0", "Course": "#C586C0",
+              "Surah": "#DCDCAA", "Screen": "#F48771"}
+TYPE_ORDER = ("Project", "Book", "Course", "Surah", "Screen")
+PIN_COLOR = "#E2C08D"
+
+STYLE = f"""
+* {{ font-family: 'Segoe UI'; font-size: 10pt; color: {TEXT}; }}
+QMainWindow, #Content {{ background: {BG}; }}
+QDialog, QMessageBox, QInputDialog {{ background: {SIDEBAR}; }}
+#Sidebar {{ background: {SIDEBAR}; border-right: 1px solid #2B2B2B; }}
+QLabel {{ background: transparent; }}
+#AppName {{ font-size: 13pt; font-weight: 600; color: {TEXT_BRIGHT}; }}
+#SideHead {{ color: {MUTED}; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }}
+#PageTitle {{ font-size: 18pt; font-weight: 600; color: {TEXT_BRIGHT}; }}
+#Sub {{ color: {MUTED}; }}
+#Small {{ color: {MUTED}; font-size: 9pt; }}
+#Status {{ color: {MUTED}; font-size: 8.5pt; }}
+#StatusWarn {{ color: #CCA700; font-size: 8.5pt; }}
+#Section {{ color: {TEXT_BRIGHT}; font-size: 10.5pt; font-weight: 600; }}
+#Path {{ color: {TEXT}; background: {INPUT}; border: 1px solid {LINE}; border-radius: 4px; padding: 6px 8px; }}
+
+QPushButton {{ background: {INPUT}; border: 1px solid {LINE}; border-radius: 5px;
+               padding: 6px 14px; color: {TEXT}; }}
+QPushButton:hover {{ background: #3A3A3A; }}
+QPushButton:disabled {{ color: #5A5A5A; border-color: #333333; }}
+QPushButton#Primary {{ background: {ACCENT}; border: 1px solid {ACCENT}; color: white; }}
+QPushButton#Primary:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QPushButton#Danger {{ background: transparent; border: 1px solid #5A2A2A; color: {RED}; }}
+QPushButton#Danger:hover {{ background: #3A2222; }}
+QPushButton#Ghost {{ background: transparent; border: none; color: {MUTED}; padding: 4px 8px; }}
+QPushButton#Ghost:hover {{ background: {HOVER}; color: {TEXT_BRIGHT}; }}
+QPushButton#Pin, QPushButton#PinOn {{ background: transparent; border: none; border-radius: 5px; padding: 0; }}
+QPushButton#Pin:hover, QPushButton#PinOn:hover {{ background: {HOVER}; }}
+QPushButton#Nav {{ background: transparent; border: none; border-radius: 5px; text-align: left;
+                   padding: 7px 12px; color: #B5B5B5; }}
+QPushButton#Nav:hover {{ background: {HOVER}; }}
+QPushButton#Nav:checked {{ background: #37373D; color: white; }}
+QPushButton#Seg {{ background: transparent; border: 1px solid {LINE}; border-radius: 5px;
+                   padding: 5px 14px; color: {MUTED}; }}
+QPushButton#Seg:hover {{ color: {TEXT_BRIGHT}; }}
+QPushButton#Seg:checked {{ background: #37373D; border-color: #555555; color: white; }}
+
+QLineEdit, QSpinBox, QPlainTextEdit {{ background: {INPUT}; border: 1px solid {LINE};
+    border-radius: 4px; padding: 6px 8px; selection-background-color: #264F78; }}
+QLineEdit:focus, QSpinBox:focus, QPlainTextEdit:focus {{ border: 1px solid {FOCUS}; }}
+
+QCheckBox {{ spacing: 8px; background: transparent; }}
+QCheckBox::indicator {{ width: 14px; height: 14px; border: 1px solid #6B6B6B;
+                        border-radius: 3px; background: {INPUT}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {FOCUS}; }}
+
+#Card {{ background: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 8px; }}
+#Card:hover {{ border-color: #45454A; }}
+#Card[pinned="true"] {{ border-color: #4D4636; }}
+#Card[pinned="true"]:hover {{ border-color: #6A5F45; }}
+#Tile {{ background: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 8px; }}
+#TileValue {{ font-size: 16pt; font-weight: 600; color: {TEXT_BRIGHT}; }}
+#Column {{ background: {BG}; border: 1px solid {CARD_BORDER}; border-radius: 8px; }}
+#TaskRow {{ background: transparent; border-radius: 5px; }}
+#TaskRow:hover {{ background: {HOVER}; }}
+
+QScrollArea {{ background: transparent; border: none; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: #424242; border-radius: 4px; min-height: 30px; }}
+QScrollBar::handle:vertical:hover {{ background: #4F4F4F; }}
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page
+    {{ height: 0; background: none; }}
+
+QMenu {{ background: {SIDEBAR}; border: 1px solid #454545; padding: 4px; }}
+QMenu::item {{ padding: 6px 22px; border-radius: 4px; }}
+QMenu::item:selected {{ background: #04395E; color: white; }}
+QMenu::separator {{ height: 1px; background: #454545; margin: 4px 6px; }}
+QListView#Popup {{ background: {SIDEBAR}; border: 1px solid #454545; outline: 0; padding: 2px; }}
+QListView#Popup::item {{ padding: 5px 8px; }}
+QListView#Popup::item:selected {{ background: #04395E; color: white; }}
+QToolTip {{ background: {SIDEBAR}; color: {TEXT}; border: 1px solid #454545; padding: 4px; }}
+#Toast {{ background: {ACCENT}; color: white; border-radius: 6px; padding: 10px 18px; }}
+"""
+
+
+def nice_date(iso: str) -> str:
+    if not iso:
+        return ""
+    d = date.fromisoformat(iso[:10])
+    return d.strftime("%b %d") if d.year == date.today().year else d.strftime("%b %d, %Y")
+
+
+MODES = ("Numbers", "Checklist")
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def steps_text(tasks) -> str:
+    return f"{sum(t.done for t in tasks)} / {len(tasks)} steps" if tasks else "No steps yet"
+
+
+def item_fraction(it: Item, tasks=None) -> float:
+    """Checklist items show the share of ticked steps exactly (current/total is rounded)."""
+    if it.use_checklist and tasks:
+        return sum(t.done for t in tasks) / len(tasks)
+    return it.fraction
+
+
+def item_percent(it: Item, tasks=None) -> int:
+    return int(item_fraction(it, tasks) * 100 + 1e-9)
+
+
+def progress_text(it: Item, tasks=None) -> str:
+    """Progress line for a card. Pass the item's tasks for checklist-mode items."""
+    if it.use_checklist and tasks is not None:
+        return steps_text(tasks)
+    if it.type == "Project":
+        return f"{it.current}% complete"
+    if it.type == "Screen":
+        return f"Episode {it.current} of {it.total}" if it.current else f"Not started  ·  {it.total} episodes"
+    return f"{it.current} / {it.total} {it.unit}"
+
+
+def gear_icon(color: str) -> QIcon:
+    """Settings gear, drawn so it's crisp at any size."""
+    import math
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.translate(32, 32)
+    path = QPainterPath()
+    teeth, r_out, r_in = 8, 29, 22
+    for i in range(teeth * 2):
+        a0 = math.pi * i / teeth
+        r = r_out if i % 2 == 0 else r_in
+        for da in (-0.17, 0.17):
+            x, y = r * math.cos(a0 + da), r * math.sin(a0 + da)
+            path.lineTo(x, y) if path.elementCount() else path.moveTo(x, y)
+    path.closeSubpath()
+    hole = QPainterPath()
+    hole.addEllipse(-9, -9, 18, 18)
+    p.fillPath(path.subtracted(hole), QColor(color))
+    p.end()
+    return QIcon(pm)
+
+
+def app_icon() -> QIcon:
+    pm = QPixmap(256, 256)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(4, 4)
+    p.setBrush(QColor(ACCENT))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(QRectF(2, 2, 60, 60), 14, 14)
+    p.setBrush(QColor("#FFFFFF"))
+    for i, w in enumerate((40, 28, 34)):
+        p.drawRoundedRect(QRectF(12, 15 + i * 13, w, 7), 3.5, 3.5)
+    p.end()
+    return QIcon(pm)
+
+
+def pin_icon(color: str) -> QIcon:
+    """A small push-pin, drawn so it matches the theme at any size."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.translate(32, 32)
+    p.rotate(45)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(color))
+    p.drawRoundedRect(QRectF(-9, -27, 18, 8), 3, 3)              # head
+    p.drawRect(QRectF(-5, -20, 10, 14))                           # body
+    p.drawRoundedRect(QRectF(-14, -7, 28, 6), 3, 3)               # collar
+    p.drawRect(QRectF(-1.6, -1, 3.2, 25))                         # needle
+    p.end()
+    return QIcon(pm)
+
+
+# ---------------------------------------------------------------- widgets
+class ProgressBar(QWidget):
+    clicked = Signal()
+
+    def __init__(self, color: str, value: float = 0.0, clickable: bool = True,
+                 thickness: int = 8, parent=None):
+        super().__init__(parent)
+        self.color = QColor(color)
+        self.value = value
+        self.clickable = clickable
+        self.thickness = thickness
+        self.hover = False
+        self.setFixedHeight(thickness + 10)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        if clickable:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setAttribute(Qt.WA_Hover)
+
+    def set_value(self, v: float):
+        self.value = max(0.0, min(1.0, v))
+        self.update()
+
+    def enterEvent(self, e):
+        self.hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self.hover = False
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.clickable and e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        h = self.thickness
+        y = (self.height() - h) / 2
+        r = h / 2
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#3A3A3A" if self.hover and self.clickable else TRACK))
+        p.drawRoundedRect(QRectF(0, y, self.width(), h), r, r)
+        if self.value > 0:
+            w = max(h, self.width() * self.value)
+            c = QColor(self.color)
+            if self.hover and self.clickable:
+                c = c.lighter(118)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(0, y, w, h), r, r)
+        p.end()
+
+
+def label(text: str = "", name: str | None = None, wrap: bool = False) -> QLabel:
+    lb = QLabel(text)
+    if name:
+        lb.setObjectName(name)
+    lb.setWordWrap(wrap)
+    return lb
+
+
+def button(text: str, name: str | None = None, slot=None, tip: str = "") -> QPushButton:
+    b = QPushButton(text)
+    if name:
+        b.setObjectName(name)
+    b.setCursor(Qt.PointingHandCursor)
+    if slot:
+        b.clicked.connect(slot)
+    if tip:
+        b.setToolTip(tip)
+    return b
+
+
+class TypeTag(QLabel):
+    def __init__(self, type_: str):
+        super().__init__(type_.upper())
+        c = TYPE_COLOR[type_]
+        self.setStyleSheet(f"color: {c}; font-size: 7.5pt; font-weight: 700; letter-spacing: 1px;"
+                           f"border: 1px solid {c}55; border-radius: 3px; padding: 1px 6px;")
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+
+def segmented(options, current, parent_layout) -> QButtonGroup:
+    group = QButtonGroup(parent_layout)
+    group.setExclusive(True)
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    for opt in options:
+        b = button(opt, "Seg")
+        b.setCheckable(True)
+        b.setChecked(opt == current)
+        group.addButton(b)
+        row.addWidget(b)
+    row.addStretch()
+    parent_layout.addLayout(row)
+    return group
+
+
+def checked_text(group: QButtonGroup) -> str:
+    b = group.checkedButton()
+    return b.text() if b else ""
+
+
+def no_arrows(spin: QSpinBox) -> QSpinBox:
+    spin.setButtonSymbols(QSpinBox.NoButtons)
+    spin.setMinimumWidth(110)
+    return spin
+
+
+# ---------------------------------------------------------------- dialogs
+UNIT_WORD = {"Book": "pages", "Course": "lessons", "Surah": "ayahs", "Screen": "episodes"}
+TITLE_HINT = {"Project": "e.g. Portfolio website", "Book": "e.g. Atomic Habits",
+              "Course": "e.g. Machine Learning Specialization",
+              "Surah": "Type a surah name or number, e.g. Al-Mulk or 67",
+              "Screen": "e.g. Breaking Bad, Attack on Titan"}
+TOTAL_LABEL = {"Book": "Total pages", "Course": "Total lessons / modules", "Surah": "Total ayahs",
+               "Screen": "Total episodes"}
+CURRENT_LABEL = {"Project": "Current progress (%)", "Book": "Pages already read",
+                 "Course": "Lessons already done", "Surah": "Ayahs already done",
+                 "Screen": "Watched up to (episode)"}
+
+
+class ItemDialog(QDialog):
+    """Add a new item or edit an existing one."""
+
+    def __init__(self, parent, store: Store, item: Item | None = None, status: str = "Active"):
+        super().__init__(parent)
+        self.store = store
+        self.item = item
+        self.completed_now = False
+        self.setWindowTitle("Edit" if item else "New item")
+        self.setMinimumWidth(500)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(8)
+        lay.addWidget(label("Edit item" if item else "Add something to track", "PageTitle"))
+        lay.addSpacing(6)
+
+        lay.addWidget(label("Type", "Small"))
+        self.type_group = segmented(TYPE_ORDER, item.type if item else "Book", lay)
+        self.type_group.buttonClicked.connect(lambda _: self._update_fields())
+
+        lay.addWidget(label("Title", "Small"))
+        self.title = QLineEdit(item.title if item else "")
+        lay.addWidget(self.title)
+        self.surah_completer = QCompleter(surahs.CHOICES, self)
+        self.surah_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.surah_completer.setFilterMode(Qt.MatchContains)
+        self.surah_completer.setMaxVisibleItems(8)
+        self.surah_completer.popup().setObjectName("Popup")
+        self.surah_completer.activated.connect(self._pick_surah)
+        self.title.editingFinished.connect(self._title_done)
+
+        lay.addWidget(label("Track progress by", "Small"))
+        self.mode_group = segmented(MODES, "Checklist" if item and item.use_checklist else "Numbers", lay)
+        self.mode_group.buttonClicked.connect(lambda _: self._update_fields())
+        self.mode_hint = label("", "Small", wrap=True)
+        lay.addWidget(self.mode_hint)
+
+        # total + current
+        self.basic = QWidget()
+        grid = QGridLayout(self.basic)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
+        self.total_lbl = label("", "Small")
+        self.total = no_arrows(QSpinBox())
+        self.total.setRange(1, 100000)
+        self.total.setValue(item.total if item and item.type != "Project" else 300)
+        self.current_lbl = label("", "Small")
+        self.current = no_arrows(QSpinBox())
+        self.current.setRange(0, 100000)
+        self.current.setValue(item.current if item else 0)
+        grid.addWidget(self.total_lbl, 0, 0)
+        grid.addWidget(self.current_lbl, 0, 1)
+        grid.addWidget(self.total, 1, 0)
+        grid.addWidget(self.current, 1, 1)
+        lay.addWidget(self.basic)
+
+        self.when_group = None
+        if not item:
+            lay.addWidget(label("When", "Small"))
+            self.when_group = segmented(("Start now", "Plan for later"),
+                                        "Plan for later" if status == "Planned" else "Start now", lay)
+
+        lay.addWidget(label("Notes (optional)", "Small"))
+        self.notes = QPlainTextEdit(item.notes if item else "")
+        self.notes.setFixedHeight(70)
+        lay.addWidget(self.notes)
+
+        self.error = label("", None, wrap=True)
+        self.error.setStyleSheet(f"color: {RED};")
+        lay.addWidget(self.error)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("Cancel", None, self.reject))
+        self.ok = button("Save" if item else "Add", "Primary", self._accept)
+        self.ok.setDefault(True)
+        row.addWidget(self.ok)
+        lay.addLayout(row)
+        self._update_fields()
+        self.title.setFocus()
+
+    def type_(self) -> str:
+        return checked_text(self.type_group)
+
+    def checklist_mode(self) -> bool:
+        return checked_text(self.mode_group) == "Checklist"
+
+    def _update_fields(self):
+        t = self.type_()
+        chk = self.checklist_mode()
+        self.basic.setVisible(not chk)
+        unit = "%" if t == "Project" else UNIT_WORD[t]
+        if chk:
+            self.mode_hint.setText("Progress = steps ticked off ÷ all steps. "
+                                   + ("You'll add the steps next." if not self.item else
+                                      "Edit the steps from the Update button."))
+        else:
+            self.mode_hint.setText(f"You enter the {unit} yourself each time you update.")
+        self.total_lbl.setVisible(t != "Project")
+        self.total.setVisible(t != "Project")
+        self.total_lbl.setText(TOTAL_LABEL.get(t, ""))
+        self.current_lbl.setText(CURRENT_LABEL.get(t, ""))
+        self.current.setSuffix(" %" if t == "Project" else "")
+        self.title.setPlaceholderText(TITLE_HINT[t])
+        self.title.setCompleter(self.surah_completer if t == "Surah" else None)
+        self.error.setText("")
+        self.adjustSize()
+
+    def _pick_surah(self, text: str):
+        found = surahs.find(text)
+        if found:
+            name, ayahs = found
+            # the completer writes the full choice text after this signal: replace it afterwards
+            QTimer.singleShot(0, lambda: self.title.setText(name))
+            self.total.setValue(ayahs)
+
+    def _title_done(self):
+        if self.type_() != "Surah":
+            return
+        found = surahs.find(self.title.text())
+        if found:
+            name, ayahs = found
+            if self.title.text() != name:
+                self.title.setText(name)
+            self.total.setValue(ayahs)
+
+    def _accept(self):
+        t = self.type_()
+        if t == "Surah":
+            self._title_done()
+        title = self.title.text().strip()
+        if not title:
+            self.error.setText("Please enter a title.")
+            self.title.setFocus()
+            return
+        chk = self.checklist_mode()
+        total = 100 if t == "Project" else self.total.value()
+        current = self.current.value()
+        if not chk and current > total:
+            self.error.setText(f"Progress can't be more than the total ({total}).")
+            return
+        notes = self.notes.toPlainText()
+        try:
+            if self.item:
+                self.completed_now = self.store.update_item(
+                    self.item.id, type_=t, title=title, total=total, current=current,
+                    notes=notes, use_checklist=chk)
+            else:
+                status = "Planned" if checked_text(self.when_group) == "Plan for later" else "Active"
+                it = self.store.add_item(t, title, total, current, status, notes, use_checklist=chk)
+                self.completed_now = it.status == "Completed"
+                self.item = it
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            return
+        self.accept()
+
+
+ADD_LABEL = {"Book": "Pages read today", "Course": "Lessons done today",
+             "Project": "Progress made today", "Surah": "Ayahs done today",
+             "Screen": "Episodes watched today"}
+SET_LABEL = {"Book": "Or set current page", "Course": "Or set lessons completed",
+             "Project": "Or set total progress", "Surah": "Or set ayahs completed",
+             "Screen": "Or set episode watched up to"}
+QUICK_STEPS = {"Book": (5, 10, 25), "Project": (5, 10, 25), "Course": (1, 2, 5),
+               "Surah": (1, 5, 10), "Screen": (1, 2, 5)}
+
+
+class UpdateDialog(QDialog):
+    """Daily progress update: add what you did today, or set the exact value."""
+
+    def __init__(self, parent, store: Store, item: Item):
+        super().__init__(parent)
+        self.store = store
+        self.item = item
+        self.completed_now = False
+        self.setWindowTitle("Update progress")
+        self.setMinimumWidth(440)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(TypeTag(item.type))
+        head.addStretch()
+        lay.addLayout(head)
+        t = label(item.title, "PageTitle", wrap=True)
+        lay.addWidget(t)
+        lay.addSpacing(4)
+
+        self.bar = ProgressBar(TYPE_COLOR[item.type], item.fraction, clickable=False)
+        lay.addWidget(self.bar)
+        self.preview = label("", "Sub")
+        lay.addWidget(self.preview)
+        lay.addSpacing(6)
+
+        self.add = no_arrows(QSpinBox())
+        self.add.setRange(0, item.total - item.current)
+        self.add.setPrefix("+ ")
+        self.set = no_arrows(QSpinBox())
+        self.set.setRange(0, item.total)
+        self.set.setValue(item.current)
+        if item.type == "Project":
+            self.add.setSuffix(" %")
+            self.set.setSuffix(" %")
+        else:
+            self.set.setSuffix(f" / {item.total}")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
+        grid.addWidget(label(ADD_LABEL[item.type], "Small"), 0, 0)
+        grid.addWidget(label(SET_LABEL[item.type], "Small"), 0, 1)
+        grid.addWidget(self.add, 1, 0)
+        grid.addWidget(self.set, 1, 1)
+        lay.addLayout(grid)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(6)
+        for s in QUICK_STEPS[item.type]:
+            txt = f"+{s} episode" if item.type == "Screen" and s == 1 else f"+{s}"
+            quick.addWidget(button(txt, "Seg", lambda _=False, s=s: self.add.setValue(self.add.value() + s)))
+        quick.addWidget(button("Finished", "Seg", lambda: self.set.setValue(item.total)))
+        quick.addStretch()
+        lay.addLayout(quick)
+
+        self.add.valueChanged.connect(self._from_add)
+        self.set.valueChanged.connect(self._from_set)
+
+        lay.addSpacing(8)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("Cancel", None, self.reject))
+        ok = button("Save", "Primary", self._accept)
+        ok.setDefault(True)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        self._refresh_preview(item.current)
+        self.add.setFocus()
+        self.add.selectAll()
+
+    def _from_add(self, v):
+        self.set.blockSignals(True)
+        self.set.setValue(min(self.item.total, self.item.current + v))
+        self.set.blockSignals(False)
+        self._refresh_preview(self.set.value())
+
+    def _from_set(self, v):
+        self.add.blockSignals(True)
+        self.add.setValue(max(0, v - self.item.current))
+        self.add.blockSignals(False)
+        self._refresh_preview(v)
+
+    def _refresh_preview(self, value):
+        it = self.item
+        frac = value / it.total if it.total else 0
+        self.bar.set_value(frac)
+        if it.type == "Project":
+            txt = f"{value}% complete"
+        elif it.type == "Screen":
+            where = f"Episode {value} of {it.total}" if value else f"Not started  ·  {it.total} episodes"
+            txt = f"{where}  ·  {int(frac * 100)}%"
+        else:
+            txt = f"{value} / {it.total} {it.unit}  ·  {int(frac * 100)}%"
+        if value >= it.total:
+            txt += "  ·  will be marked complete"
+        self.preview.setText(txt)
+
+    def _accept(self):
+        self.completed_now = self.store.set_progress(self.item.id, self.set.value())
+        self.accept()
+
+
+class TaskText(QLabel):
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, e):
+        self.double_clicked.emit()
+
+
+class ChecklistDialog(QDialog):
+    """Mini window: Plan (left) and Completed (right) steps for an item."""
+    completed = Signal(str)
+
+    def __init__(self, parent, store: Store, item: Item):
+        super().__init__(parent)
+        self.store = store
+        self.item_id = item.id
+        self.setWindowTitle(item.title)
+        self.resize(720, 470)
+        self.setMinimumSize(560, 360)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 16)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.addWidget(TypeTag(item.type))
+        head.addSpacing(6)
+        self.title = label(item.title, "AppName")
+        head.addWidget(self.title, 1)
+        self.summary = label("", "Sub")
+        head.addWidget(self.summary)
+        lay.addLayout(head)
+        self.bar = ProgressBar(TYPE_COLOR[item.type], item.fraction, clickable=False, thickness=6)
+        lay.addWidget(self.bar)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+        self.plan_box, self.plan_list, self.plan_head = self._column("PLAN")
+        self.done_box, self.done_list, self.done_head = self._column("COMPLETED")
+        self.add_input = QLineEdit()
+        self.add_input.setPlaceholderText("Add a step and press Enter")
+        self.add_input.returnPressed.connect(self._add)
+        self.plan_box.layout().addWidget(self.add_input)
+        cols.addWidget(self.plan_box, 1)
+        cols.addWidget(self.done_box, 1)
+        lay.addLayout(cols, 1)
+
+        foot = QHBoxLayout()
+        foot.addWidget(label("Progress comes from the steps you tick off", "Small"))
+        foot.addStretch()
+        foot.addWidget(label("Double-click a step to rename", "Small"))
+        foot.addSpacing(10)
+        close = button("Close", "Primary", self.accept)
+        close.setAutoDefault(False)
+        foot.addWidget(close)
+        lay.addLayout(foot)
+        self.rebuild()
+        self.add_input.setFocus()
+
+    def _column(self, title):
+        box = QFrame()
+        box.setObjectName("Column")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+        head = label(title, "SideHead")
+        v.addWidget(head)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        lst = QVBoxLayout(inner)
+        lst.setContentsMargins(0, 0, 4, 0)
+        lst.setSpacing(2)
+        lst.addStretch()
+        scroll.setWidget(inner)
+        v.addWidget(scroll, 1)
+        return box, lst, head
+
+    def item(self) -> Item:
+        return self.store.get(self.item_id)
+
+    def rebuild(self):
+        it = self.item()
+        tasks = self.store.tasks_for(self.item_id)
+        plan = [t for t in tasks if not t.done]
+        done = sorted((t for t in tasks if t.done), key=lambda t: t.done_on, reverse=True)
+        for lst, rows, is_done in ((self.plan_list, plan, False), (self.done_list, done, True)):
+            while lst.count() > 1:
+                w = lst.takeAt(0).widget()
+                if w:
+                    w.setParent(None)
+                    w.deleteLater()
+            if not rows:
+                empty = label("Nothing yet" if is_done else "No planned steps", "Small")
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setContentsMargins(0, 18, 0, 0)
+                lst.insertWidget(lst.count() - 1, empty)
+                empty.show()
+            for t in rows:
+                row = self._row(t)
+                lst.insertWidget(lst.count() - 1, row)
+                row.show()   # count it in the layout right away
+        self.plan_head.setText(f"PLAN  ·  {len(plan)}")
+        self.done_head.setText(f"COMPLETED  ·  {len(done)}")
+        self.bar.set_value(item_fraction(it, tasks))
+        self.summary.setText(f"{steps_text(tasks)}  ·  {item_percent(it, tasks)}%")
+
+    def _row(self, t: Task) -> QWidget:
+        row = QFrame()
+        row.setObjectName("TaskRow")
+        row.setAttribute(Qt.WA_Hover)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(6, 4, 4, 4)
+        h.setSpacing(8)
+        tick = button("✓" if t.done else "", "Ghost",
+                      lambda: self._toggle(t.id, not t.done),
+                      "Move back to plan" if t.done else "Mark as completed")
+        tick.setFixedSize(22, 22)
+        color = GREEN if t.done else "#6B6B6B"
+        tick.setStyleSheet(f"QPushButton {{ border: 1.5px solid {color}; border-radius: 11px;"
+                           f"color: {GREEN}; padding: 0; font-weight: 700; background: transparent; }}"
+                           f"QPushButton:hover {{ border-color: {GREEN}; background: #2E3B2E; }}")
+        h.addWidget(tick, 0, Qt.AlignTop)
+        txt = TaskText(t.text)
+        txt.setWordWrap(True)
+        txt.setToolTip(f"Added {nice_date(t.created)}" + (f" · done {nice_date(t.done_on)}" if t.done else ""))
+        if t.done:
+            f = txt.font()
+            f.setStrikeOut(True)
+            txt.setFont(f)
+            txt.setStyleSheet(f"color: {MUTED};")
+        txt.double_clicked.connect(lambda: self._rename(t.id, t.text))
+        h.addWidget(txt, 1)
+        rm = button("×", "Ghost", lambda: self._delete(t.id), "Delete step")
+        rm.setFixedSize(22, 22)
+        rm.setStyleSheet("QPushButton { padding: 0; font-size: 12pt; }")
+        h.addWidget(rm, 0, Qt.AlignTop)
+        return row
+
+    def _after(self, completed: bool):
+        self.rebuild()
+        if completed:
+            self.completed.emit(self.item().title)
+
+    def _add(self):
+        text = self.add_input.text().strip()
+        if not text:
+            self.add_input.clear()
+            return
+        self.store.add_task(self.item_id, text)
+        self.add_input.clear()
+        self._after(False)
+
+    def _toggle(self, task_id, done):
+        self._after(self.store.set_task_done(task_id, done))
+
+    def _delete(self, task_id):
+        self._after(self.store.delete_task(task_id))
+
+    def _rename(self, task_id, old):
+        text, ok = QInputDialog.getText(self, "Rename step", "Step:", QLineEdit.Normal, old)
+        if ok and text.strip():
+            self.store.rename_task(task_id, text)
+            self.rebuild()
+
+
+class SettingsDialog(QDialog):
+    """Open at Windows start, the backup copy folder (e.g. Google Drive) and the data folder."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self.store = win.store
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(8)
+        lay.addWidget(label("Settings", "PageTitle"))
+        lay.addSpacing(8)
+
+        lay.addWidget(label("Startup", "Section"))
+        self.autostart = QCheckBox("Open when Windows starts")
+        self.autostart.setChecked(autostart_enabled())
+        self.autostart.setToolTip("Start the tracker automatically when you sign in to Windows")
+        self.autostart.toggled.connect(self._toggle_autostart)
+        lay.addWidget(self.autostart)
+        lay.addSpacing(14)
+
+        lay.addWidget(label("Backup copy", "Section"))
+        lay.addWidget(label("Keep a second copy of your database in another folder, for example your "
+                            "Google Drive folder. The database on this PC is the main copy: after every "
+                            "change, the copy in that folder is made exactly the same as it.", "Sub", wrap=True))
+        self.mirror_path = label("", "Path", wrap=True)
+        self.mirror_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.mirror_path)
+        self.mirror_state = label("", "Small", wrap=True)
+        lay.addWidget(self.mirror_state)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.choose_btn = button("Choose folder…", "Primary", lambda: self.choose_folder())  # clicked() passes a bool
+        self.open_btn = button("Open folder", None, lambda: os.startfile(self.store.mirror_dir))
+        self.sync_btn = button("Copy now", None, self._sync_now, "Bring the backup copy up to date now")
+        self.remove_btn = button("Stop using", None, self.remove_folder)
+        for b in (self.choose_btn, self.open_btn, self.sync_btn, self.remove_btn):
+            b.setAutoDefault(False)
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addSpacing(14)
+
+        lay.addWidget(label("Data on this PC (main copy)", "Section"))
+        p = label(self.store.path, "Path", wrap=True)
+        p.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(p)
+        lay.addWidget(label("A dated copy is also kept every day in the backups folder next to it "
+                            "(last 14 days).", "Small", wrap=True))
+        row = QHBoxLayout()
+        ob = button("Open data folder", None, lambda: os.startfile(self.store.folder))
+        ob.setAutoDefault(False)
+        row.addWidget(ob)
+        row.addStretch()
+        lay.addLayout(row)
+
+        lay.addSpacing(10)
+        row = QHBoxLayout()
+        row.addStretch()
+        close = button("Close", "Primary", self.accept)
+        close.setDefault(True)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self._refresh()
+
+    def _refresh(self):
+        st = self.store
+        on = bool(st.mirror_dir)
+        self.mirror_path.setText(st.mirror_dir if on else "Not set up")
+        if not on:
+            self.mirror_state.setText("")
+        elif st.mirror_error:
+            self.mirror_state.setText(f"⚠  Not up to date: {st.mirror_error}. It's retried automatically.")
+            self.mirror_state.setStyleSheet("color: #CCA700;")
+        else:
+            when = st.mirror_synced[11:16] if st.mirror_synced else ""
+            self.mirror_state.setText(f"✓  Up to date{'  ·  checked ' + when if when else ''}")
+            self.mirror_state.setStyleSheet(f"color: {GREEN};")
+        self.choose_btn.setText("Change folder…" if on else "Choose folder…")
+        for b in (self.open_btn, self.sync_btn, self.remove_btn):
+            b.setVisible(on)
+        self.win._update_status()
+
+    def _toggle_autostart(self, on: bool):
+        if set_autostart(on):
+            self.win.show_toast("Will open when Windows starts" if on else "Won't open at startup")
+        else:
+            self.autostart.blockSignals(True)
+            self.autostart.setChecked(not on)
+            self.autostart.blockSignals(False)
+            QMessageBox.warning(self, "Startup", "Couldn't change the Windows startup setting.")
+
+    def choose_folder(self, folder: str | None = None):
+        if folder is None:
+            folder = QFileDialog.getExistingDirectory(self, "Folder for the backup copy",
+                                                      self.store.mirror_dir or os.path.expanduser("~"))
+        if not folder:
+            return
+        folder = os.path.abspath(folder)
+        if os.path.normcase(folder) == os.path.normcase(self.store.folder):
+            QMessageBox.warning(self, "Backup copy", "Choose a different folder from the one the main "
+                                                     "database is in.")
+            return
+        if not self._check_existing(folder):
+            return
+        self.store.set_mirror(folder)
+        set_setting(BACKUP_SETTING, folder)
+        self._refresh()
+        self.win.refresh()
+
+    def _check_existing(self, folder: str) -> bool:
+        """The folder may already hold a tracker database (e.g. from another PC). Returns False to cancel."""
+        target = os.path.join(folder, DB_NAME)
+        if not os.path.exists(target):
+            return True
+        import filecmp
+        if filecmp.cmp(target, self.store.path, shallow=False):
+            return True
+        info = db_summary(target)
+        box = QMessageBox(self)
+        box.setWindowTitle("Backup copy")
+        box.setIcon(QMessageBox.Question)
+        if info is None:
+            box.setText(f"That folder already has a file named {DB_NAME}, but it isn't a tracker database.\n\n"
+                        "It will be replaced by a copy of your data.")
+            box.addButton("Replace it", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            return box.buttonRole(box.clickedButton()) == QMessageBox.AcceptRole
+        when = info["updated"][:16] or "unknown"
+        mine = len(self.store.items)
+        box.setText(f"That folder already has a tracker database:\n"
+                    f"{plural(info['items'], 'item')}, last change {when}.\n\n"
+                    f"This PC has {plural(mine, 'item')}. The data on this PC is the main copy, so the copy "
+                    f"in that folder will be replaced to match it.")
+        keep = box.addButton("Replace it with this PC's data", QMessageBox.AcceptRole)
+        use = box.addButton("Use that copy here instead", QMessageBox.DestructiveRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(keep)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is keep:
+            return True
+        if clicked is use:
+            r = QMessageBox.warning(
+                self, "Use that copy",
+                f"Replace the data on this PC with the copy from that folder ({plural(info['items'], 'item')})?\n\n"
+                "Your current data is kept first in the backups folder.",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            if r == QMessageBox.Yes:
+                try:
+                    self.store.restore_from(target)
+                except (ValueError, OSError) as exc:
+                    QMessageBox.warning(self, "Use that copy", f"Couldn't use that copy: {exc}")
+                    return False
+                self.win.show_toast("Data loaded from the backup copy")
+                return True
+        return False
+
+    def _sync_now(self):
+        if self.store.dirty:
+            self.store.save()
+        self.store.sync_mirror()
+        self._refresh()
+
+    def remove_folder(self):
+        r = QMessageBox.question(self, "Stop using the backup copy",
+                                 "Stop keeping a copy in this folder?\n\n"
+                                 "The copy already there stays, but won't be updated any more.",
+                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if r == QMessageBox.Yes:
+            self.store.set_mirror("")
+            set_setting(BACKUP_SETTING, "")
+            self._refresh()
+
+
+# ---------------------------------------------------------------- item card
+class ItemCard(QFrame):
+    def __init__(self, win: "MainWindow", it: Item):
+        super().__init__()
+        self.win = win
+        self.it = it
+        self.setObjectName("Card")
+        self.setProperty("pinned", it.pinned)
+        self.setAttribute(Qt.WA_Hover)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 14, 14, 14)
+        v.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(TypeTag(it.type), 0, Qt.AlignVCenter)
+        title = label(it.title)
+        title.setStyleSheet(f"font-size: 11.5pt; font-weight: 600; color: {TEXT_BRIGHT};")
+        title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        top.addWidget(title, 1)
+        if it.status == "Active":
+            top.addWidget(button("Update", "Primary", lambda: win.update_progress(it.id),
+                                 "Log today's progress"))
+        elif it.status == "Planned":
+            top.addWidget(button("Start", None, lambda: win.start(it.id), "Move to In progress"))
+        else:
+            done = label(f"✓  Completed {nice_date(it.completed)}")
+            done.setStyleSheet(f"color: {GREEN}; font-size: 9pt;")
+            top.addWidget(done)
+        pin = button("", "Ghost", lambda: win.toggle_pin(it.id),
+                     "Unpin" if it.pinned else "Pin to top")
+        pin.setObjectName("PinOn" if it.pinned else "Pin")
+        pin.setIcon(pin_icon(PIN_COLOR if it.pinned else "#6B6B6B"))
+        pin.setIconSize(QSize(15, 15))
+        pin.setFixedSize(30, 30)
+        top.addWidget(pin)
+        self.pin_btn = pin
+        more = button("⋯", "Ghost", tip="More")
+        more.setFixedWidth(34)
+        more.setStyleSheet("QPushButton { font-size: 13pt; padding: 0 0 4px 0; }")
+        more.clicked.connect(lambda: self._menu(more))
+        top.addWidget(more)
+        v.addLayout(top)
+
+        bar_row = QHBoxLayout()
+        bar_row.setSpacing(12)
+        color = GREEN if it.status == "Completed" else TYPE_COLOR[it.type]
+        # the bar opens the same view as Update (checklist or numbers); finished numbers items aren't editable here
+        tasks = win.store.tasks_for(it.id)
+        clickable = it.use_checklist or it.status != "Completed"
+        bar = ProgressBar(color, item_fraction(it, tasks), clickable=clickable)
+        if clickable:
+            bar.setToolTip("Click to open the checklist" if it.use_checklist else "Click to update progress")
+            bar.clicked.connect(lambda: win.update_progress(it.id))
+        bar_row.addWidget(bar, 1)
+        pct = label(f"{item_percent(it, tasks)}%")
+        pct.setStyleSheet(f"color: {TEXT_BRIGHT}; font-weight: 600;")
+        pct.setMinimumWidth(40)
+        pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bar_row.addWidget(pct)
+        v.addLayout(bar_row)
+
+        meta = [progress_text(it, tasks)]
+        if it.status == "Active" and it.started:
+            meta.append(f"started {nice_date(it.started)}")
+        elif it.status == "Planned":
+            meta.append(f"added {nice_date(it.created)}")
+        if it.status == "Active":
+            meta.append(f"updated {nice_date(it.updated)}")
+        v.addWidget(label("  ·  ".join(meta), "Small"))
+        if it.notes:
+            n = label(it.notes, "Small", wrap=True)
+            n.setStyleSheet(f"color: #9D9D9D; font-size: 9pt; font-style: italic;")
+            v.addWidget(n)
+
+    def _menu(self, anchor: QWidget):
+        w, it = self.win, self.it
+        m = QMenu(self)
+        if it.use_checklist:
+            m.addAction("Open checklist", lambda: w.open_checklist(it.id))
+        elif it.status != "Completed":
+            m.addAction("Update progress…", lambda: w.update_progress(it.id))
+        m.addAction("Edit…", lambda: w.edit_item(it.id))
+        m.addAction("Unpin" if it.pinned else "Pin to top", lambda: w.toggle_pin(it.id))
+        m.addSeparator()
+        if it.status == "Active":
+            m.addAction("Mark as completed", lambda: w.complete(it.id))
+            m.addAction("Move to Planned", lambda: w.plan(it.id))
+        elif it.status == "Planned":
+            m.addAction("Start now", lambda: w.start(it.id))
+            m.addAction("Mark as completed", lambda: w.complete(it.id))
+        else:
+            m.addAction("Reopen (move to In progress)", lambda: w.reopen(it.id))
+        m.addSeparator()
+        m.addAction("Delete", lambda: w.delete(it.id))
+        m.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
+
+
+# ---------------------------------------------------------------- main window
+FILTERS = {"All": None, "Projects": "Project", "Books": "Book", "Courses": "Course",
+           "Surahs": "Surah", "Screen": "Screen"}
+PAGES = (("Active", "In progress"), ("Planned", "Planned"), ("Completed", "Completed"))
+SUBTITLES = {
+    "Active": "Update daily. Click a progress bar to update it.",
+    "Planned": "Future books, courses and projects.",
+    "Completed": "Everything you've finished.",
+}
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, store: Store):
+        super().__init__()
+        self.store = store
+        self.page = "Active"
+        self.filter = "All"
+        self.setWindowTitle("Personal Tracker")
+        self.setWindowIcon(app_icon())
+        self.resize(1080, 720)
+        self.setMinimumSize(820, 540)
+
+        root = QWidget()
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        self.setCentralWidget(root)
+
+        # ---- sidebar
+        side = QFrame()
+        side.setObjectName("Sidebar")
+        side.setFixedWidth(230)
+        s = QVBoxLayout(side)
+        s.setContentsMargins(14, 20, 14, 16)
+        s.setSpacing(4)
+        brand = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(app_icon().pixmap(22, 22))
+        brand.addWidget(logo)
+        brand.addWidget(label("Tracker", "AppName"), 1)
+        s.addLayout(brand)
+        s.addSpacing(22)
+        s.addWidget(label("  LIBRARY", "SideHead"))
+        s.addSpacing(4)
+        self.nav = {}
+        self.nav_group = QButtonGroup(self)
+        for key, name in PAGES:
+            b = button(name, "Nav", lambda _=False, k=key: self.show_page(k))
+            b.setCheckable(True)
+            self.nav_group.addButton(b)
+            self.nav[key] = b
+            s.addWidget(b)
+        s.addStretch()
+        self.settings_btn = button("Settings", "Nav", self.open_settings,
+                                   "Backup folder (Google Drive), open at Windows start, data folder")
+        self.settings_btn.setIcon(gear_icon("#C5C5C5"))
+        self.settings_btn.setIconSize(QSize(16, 16))
+        s.addWidget(self.settings_btn)
+        s.addSpacing(8)
+        self.status = label("", "Status", wrap=True)
+        s.addWidget(self.status)
+        h.addWidget(side)
+
+        # ---- content
+        content = QWidget()
+        content.setObjectName("Content")
+        c = QVBoxLayout(content)
+        c.setContentsMargins(36, 28, 36, 20)
+        c.setSpacing(14)
+
+        header = QHBoxLayout()
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self.page_title = label("", "PageTitle")
+        self.page_sub = label("", "Sub")
+        titles.addWidget(self.page_title)
+        titles.addWidget(self.page_sub)
+        header.addLayout(titles, 1)
+        self.add_btn = button("+  New", "Primary", self.add_item, "Add a project, book, course, surah or show (Ctrl+N)")
+        header.addWidget(self.add_btn, 0, Qt.AlignTop)
+        c.addLayout(header)
+
+        self.tiles_row = QHBoxLayout()
+        self.tiles_row.setSpacing(12)
+        self.tiles = {}
+        for key, cap in (("active", "In progress"), ("pages_week", "Pages read this week"),
+                         ("completed_year", "Completed this year")):
+            tile = QFrame()
+            tile.setObjectName("Tile")
+            tv = QVBoxLayout(tile)
+            tv.setContentsMargins(16, 12, 16, 12)
+            tv.setSpacing(0)
+            val = label("0", "TileValue")
+            cap_lbl = label(cap, "Small")
+            tv.addWidget(val)
+            tv.addWidget(cap_lbl)
+            self.tiles[key] = (val, cap_lbl)
+            self.tiles_row.addWidget(tile)
+        c.addLayout(self.tiles_row)
+
+        frow = QHBoxLayout()
+        frow.setSpacing(6)
+        self.filter_group = QButtonGroup(self)
+        for f in FILTERS:
+            b = button(f, "Seg", lambda _=False, f=f: self.set_filter(f))
+            b.setCheckable(True)
+            b.setChecked(f == "All")
+            self.filter_group.addButton(b)
+            frow.addWidget(b)
+        frow.addStretch()
+        self.count_lbl = label("", "Small")
+        frow.addWidget(self.count_lbl)
+        c.addLayout(frow)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.list = QVBoxLayout(inner)
+        self.list.setContentsMargins(0, 0, 8, 8)
+        self.list.setSpacing(10)
+        self.list.addStretch()
+        self.scroll.setWidget(inner)
+        c.addWidget(self.scroll, 1)
+        h.addWidget(content, 1)
+
+        self.toast = QLabel(content)
+        self.toast.setObjectName("Toast")
+        self.toast.hide()
+        self.toast_timer = QTimer(self)
+        self.toast_timer.setSingleShot(True)
+        self.toast_timer.timeout.connect(self.toast.hide)
+
+        new_act = QAction(self)
+        new_act.setShortcut("Ctrl+N")
+        new_act.triggered.connect(self.add_item)
+        self.addAction(new_act)
+
+        # retry saving / updating the backup copy (e.g. Google Drive not ready yet at sign-in)
+        self.retry = QTimer(self)
+        self.retry.timeout.connect(self._retry_save)
+        self.retry.start(3000)
+
+        self.show_page("Active")
+        if store.load_warning:
+            QTimer.singleShot(200, lambda: QMessageBox.warning(self, "Data file", store.load_warning))
+        elif store.load_note:
+            QTimer.singleShot(200, lambda: QMessageBox.information(self, "Database", store.load_note))
+
+    # ------------------------------------------------------------ rendering
+    def show_page(self, key: str):
+        self.page = key
+        self.nav[key].setChecked(True)
+        self.refresh()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def set_filter(self, f: str):
+        self.filter = f
+        self.refresh()
+        self.scroll.verticalScrollBar().setValue(0)
+
+    def refresh(self):
+        st = self.store
+        for key, name in PAGES:
+            self.nav[key].setText(f"{name}   {st.count(key)}" if st.count(key) else name)
+        title = dict(PAGES)[self.page]
+        self.page_title.setText(title)
+        self.page_sub.setText(SUBTITLES[self.page])
+        self.add_btn.setText("+  Plan new" if self.page == "Planned" else "+  New")
+
+        stats = st.stats()
+        self.tiles["active"][0].setText(str(stats["active"]))
+        self.tiles["pages_week"][0].setText(str(stats["pages_week"]))
+        self.tiles["pages_week"][1].setText(
+            f"Pages read this week  ·  {stats['pages_today']} today")
+        self.tiles["completed_year"][0].setText(str(stats["completed_year"]))
+        self.tiles["completed_year"][1].setText(f"Completed in {stats['year']}")
+
+        type_ = FILTERS.get(self.filter)
+        items = st.items_by(self.page, type_)
+        # Keep the list where it was. If a card's button has keyboard focus (e.g. the Update button that
+        # opened a dialog), deleting it makes Qt hand focus to another card and scroll to it: move focus
+        # out of the list first, and put the scroll position back afterwards.
+        sb = self.scroll.verticalScrollBar()
+        keep = sb.value()
+        fw = QApplication.focusWidget()
+        if fw is not None and self.scroll.isAncestorOf(fw):
+            self.scroll.setFocus(Qt.OtherFocusReason)
+        while self.list.count() > 1:
+            w = self.list.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        if not items:
+            msg = {"Active": "Nothing in progress yet.\nClick “+ New” to add something to track.",
+                   "Planned": "No future plans yet.\nClick “+ Plan new” to add one.",
+                   "Completed": "Nothing completed yet. You'll get there!"}[self.page]
+            empty = label(msg, "Sub")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setContentsMargins(0, 60, 0, 0)
+            self.list.insertWidget(0, empty)
+            empty.show()
+        for i, it in enumerate(items):
+            card = ItemCard(self, it)
+            self.list.insertWidget(i, card)
+            card.show()   # new children are hidden until shown; hidden ones get no height
+        self.count_lbl.setText(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+        self._update_status()
+        # lay the new cards out now; otherwise they're briefly squashed into the old height
+        self.list.activate()
+        inner = self.scroll.widget()
+        vw = self.scroll.viewport().width()
+        need = max(inner.minimumSizeHint().height(), inner.heightForWidth(vw))
+        inner.setMinimumHeight(need)   # the scroll area always honours an explicit minimum
+        inner.resize(vw, max(self.scroll.viewport().height(), need))
+        sb.setValue(min(keep, sb.maximum()))
+
+    def _update_status(self):
+        st = self.store
+        if st.save_error:
+            self.status.setObjectName("StatusWarn")
+            self.status.setText("⚠  " + st.save_error)
+        elif st.mirror_error:
+            self.status.setObjectName("StatusWarn")
+            self.status.setText(f"Saved on this PC.\n⚠  Backup copy not updated: {st.mirror_error}. "
+                                "Retrying automatically.")
+        else:
+            self.status.setObjectName("Status")
+            self.status.setText("All changes saved" + ("\nBackup copy up to date" if st.mirror_dir else ""))
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+
+    def open_settings(self):
+        SettingsDialog(self).exec()
+        self._update_status()
+
+    def _retry_save(self):
+        st = self.store
+        before = (st.save_error, st.mirror_error)
+        if st.dirty:
+            st.save()
+        elif st.mirror_pending:
+            st.sync_mirror()
+        if (st.save_error, st.mirror_error) != before:
+            self._update_status()
+
+    def show_toast(self, text: str):
+        self.toast.setText(text)
+        self.toast.adjustSize()
+        parent = self.toast.parentWidget()
+        self.toast.move((parent.width() - self.toast.width()) // 2, parent.height() - self.toast.height() - 24)
+        self.toast.raise_()
+        self.toast.show()
+        self.toast_timer.start(3200)
+
+    def _celebrate(self, title: str):
+        self.show_toast(f"🎉  “{title}” completed. Moved to Completed.")
+
+    # ------------------------------------------------------------ actions
+    def add_item(self):
+        d = ItemDialog(self, self.store, status="Planned" if self.page == "Planned" else "Active")
+        if d.exec():
+            it = d.item
+            if d.completed_now:
+                self._celebrate(it.title)
+            elif it.status != self.page and self.page != "Completed":
+                self.show_toast(f"Added to {dict(PAGES)[it.status]}")
+            self.refresh()
+            if it.use_checklist:       # checklist mode: add the steps right away
+                self.open_checklist(it.id)
+
+    def edit_item(self, item_id: str):
+        it = self.store.get(item_id)
+        if not it:
+            return
+        d = ItemDialog(self, self.store, it)
+        if d.exec():
+            if d.completed_now:
+                self._celebrate(it.title)
+            self.refresh()
+
+    def update_progress(self, item_id: str):
+        """Update / progress bar: opens the checklist or the numbers dialog, per the item's mode."""
+        it = self.store.get(item_id)
+        if not it:
+            return
+        if it.use_checklist:
+            self.open_checklist(item_id)
+            return
+        d = UpdateDialog(self, self.store, it)
+        d.exec()
+        if d.completed_now:
+            self._celebrate(it.title)
+        self.refresh()
+
+    def open_checklist(self, item_id: str):
+        it = self.store.get(item_id)
+        if not it:
+            return
+        d = ChecklistDialog(self, self.store, it)
+        d.completed.connect(self._celebrate)
+        d.exec()
+        self.refresh()
+
+    def toggle_pin(self, item_id):
+        it = self.store.get(item_id)
+        if not it:
+            return
+        self.store.set_pinned(item_id, not it.pinned)
+        self.show_toast("Pinned to top" if it.pinned else "Unpinned")
+        self.refresh()
+
+    def start(self, item_id):
+        self.store.start_item(item_id)
+        self.show_toast("Moved to In progress")
+        self.refresh()
+
+    def plan(self, item_id):
+        self.store.plan_item(item_id)
+        self.show_toast("Moved to Planned")
+        self.refresh()
+
+    def complete(self, item_id):
+        it = self.store.get(item_id)
+        self.store.complete_item(item_id)
+        self._celebrate(it.title)
+        self.refresh()
+
+    def reopen(self, item_id):
+        self.store.reopen_item(item_id)
+        self.show_toast("Moved back to In progress")
+        self.refresh()
+
+    def delete(self, item_id):
+        it = self.store.get(item_id)
+        if not it:
+            return
+        r = QMessageBox.question(self, "Delete",
+                                 f"Delete “{it.title}” and its checklist?\n"
+                                 f"Its past progress stays in the history.",
+                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if r == QMessageBox.Yes:
+            self.store.delete_item(item_id)
+            self.refresh()
+
+    def closeEvent(self, e):
+        if not self.store.dirty and self.store.mirror_pending:
+            self.store.sync_mirror()      # last try; otherwise it's done at the next start
+        while self.store.dirty and not self.store.save():
+            r = QMessageBox.warning(
+                self, "Not saved",
+                self.store.save_error + "\n\nRetry, or quit without saving the latest change?",
+                QMessageBox.Retry | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Retry)
+            if r == QMessageBox.Discard:
+                break
+            if r == QMessageBox.Cancel:
+                e.ignore()
+                return
+        e.accept()
+
+
+# ---------------------------------------------------------------- Windows integration
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_KEY = r"Software\PersonalTracker"
+RUN_NAME = "PersonalTracker"
+BACKUP_SETTING = "BackupFolder"     # folder for the identical backup copy (e.g. Google Drive)
+WINDOW_TITLE = "Personal Tracker"
+_mutex = None  # keeps the single-instance lock alive
+
+
+def startup_command() -> str:
+    """The command Windows runs at sign-in: the exe, or pythonw + main.py from source."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pyw}" "{os.path.abspath(__file__)}"'
+
+
+def autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, RUN_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(on: bool) -> bool:
+    """Add/remove the app from Windows startup and remember the choice. Returns success."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, APP_KEY) as k:
+            winreg.SetValueEx(k, "AutostartChoice", 0, winreg.REG_DWORD, int(on))
+        return True
+    except OSError:
+        return False
+
+
+def init_autostart():
+    """First run: turn startup on. Later runs: keep the user's choice and fix the path
+    if the exe was moved."""
+    if sys.platform != "win32":
+        return
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APP_KEY) as k:
+            choice = winreg.QueryValueEx(k, "AutostartChoice")[0]
+    except OSError:
+        choice = None
+    if choice is None or choice:
+        current = None
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+                current = winreg.QueryValueEx(k, RUN_NAME)[0]
+        except OSError:
+            pass
+        if current != startup_command():
+            set_autostart(True)
+
+
+def already_running() -> bool:
+    """Only one copy may run (two would overwrite each other's Excel saves).
+    If one is open, bring it to the front and return True."""
+    global _mutex
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    k32, u32 = ctypes.windll.kernel32, ctypes.windll.user32
+    k32.SetLastError(0)
+    _mutex = k32.CreateMutexW(None, False, "PersonalTracker.SingleInstance")
+    if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        hwnd = u32.FindWindowW(None, WINDOW_TITLE)
+        if hwnd:
+            u32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            u32.SetForegroundWindow(hwnd)
+        return True
+    return False
+
+
+def apply_theme(app: QApplication):
+    from PySide6.QtGui import QPalette
+    app.setStyle("Fusion")
+    pal = app.palette()
+    for role, col in ((QPalette.Window, SIDEBAR), (QPalette.Base, INPUT), (QPalette.Text, TEXT),
+                      (QPalette.WindowText, TEXT), (QPalette.ButtonText, TEXT), (QPalette.Button, INPUT),
+                      (QPalette.PlaceholderText, "#6E6E6E"), (QPalette.Highlight, "#264F78"),
+                      (QPalette.HighlightedText, "#FFFFFF"), (QPalette.ToolTipBase, SIDEBAR),
+                      (QPalette.ToolTipText, TEXT)):
+        pal.setColor(role, QColor(col))
+    app.setPalette(pal)
+    app.setStyleSheet(STYLE)
+    app.setWindowIcon(app_icon())
+
+
+def get_setting(name: str, default: str = "") -> str:
+    if sys.platform != "win32":
+        return default
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APP_KEY) as k:
+            return str(winreg.QueryValueEx(k, name)[0])
+    except OSError:
+        return default
+
+
+def set_setting(name: str, value: str) -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, APP_KEY) as k:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, value)
+        return True
+    except OSError:
+        return False
+
+
+def main():
+    if sys.platform == "win32":
+        try:  # own taskbar icon instead of the python one
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("personal.tracker")
+        except Exception:
+            pass
+    if already_running():
+        return
+    init_autostart()
+    app = QApplication(sys.argv)
+    apply_theme(app)
+    try:
+        store = Store(DATA_FILE, get_setting(BACKUP_SETTING))
+    except Exception as exc:   # e.g. the one-time Excel import failed: the Excel file is left untouched
+        QMessageBox.critical(None, "Personal Tracker", f"Couldn't open your data:\n{exc}")
+        return
+    win = MainWindow(store)
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

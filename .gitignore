@@ -1,0 +1,13 @@
+# Personal data: the tracker database, its backups and the old Excel file. Never commit these.
+data/
+
+# Build output (rebuild with build_exe.bat)
+Tracker.exe
+build/
+dist/
+*.spec
+
+# Python / temp files
+__pycache__/
+*.pyc
+*.tmp

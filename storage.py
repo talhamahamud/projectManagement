@@ -1,0 +1,746 @@
+"""Database storage for the Personal Tracker.
+
+All data lives in one SQLite database file, data/tracker.db (the MAIN copy), with tables:
+  items  - every project / book / course / surah / screen item
+  tasks  - plan / completed checklist steps for an item
+  log    - one row per progress update (your daily history)
+  meta   - schema version etc.
+
+Optionally a second, identical copy is kept in a folder of the user's choice (e.g. a Google Drive
+folder): the "mirror". The main copy always wins: after every save, and at start-up, the mirror is
+overwritten so it matches the main copy exactly.
+
+The first time this version starts it imports the old Excel file (data/tracker.xlsx) and then renames
+that file to tracker_excel_before_database.xlsx, so the old data is never deleted.
+"""
+from __future__ import annotations
+
+import filecmp
+import os
+import shutil
+import sqlite3
+import uuid
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+
+TYPES = ("Project", "Book", "Course", "Surah", "Screen")
+STATUSES = ("Active", "Planned", "Completed")
+UNITS = {"Project": "%", "Book": "pages", "Course": "lessons", "Surah": "ayahs",
+         "Screen": "episodes"}
+# Every item has one progress mode (the `use_checklist` column):
+#   numbers   -> current/total are typed in (Update dialog)
+#   checklist -> progress = ticked steps / all steps x total (Plan/Completed window)
+CHECKLIST_UNIT = "checklist"     # log unit for checklist-driven changes (kept out of "pages read")
+
+DB_NAME = "tracker.db"
+OLD_EXCEL_NAME = "tracker.xlsx"                          # before 2026-12-20 the data lived here
+OLD_EXCEL_DONE = "tracker_excel_before_database.xlsx"   # ...and is renamed to this after import
+SCHEMA_VERSION = "1"
+KEEP_BACKUPS = 14
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY, position INTEGER NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL,
+    status TEXT NOT NULL, current INTEGER NOT NULL, total INTEGER NOT NULL,
+    use_checklist INTEGER NOT NULL, notes TEXT NOT NULL, created TEXT NOT NULL, started TEXT NOT NULL,
+    completed TEXT NOT NULL, updated TEXT NOT NULL, pinned INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY, position INTEGER NOT NULL, item_id TEXT NOT NULL, text TEXT NOT NULL,
+    done INTEGER NOT NULL, created TEXT NOT NULL, done_on TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS log (
+    seq INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, item_id TEXT NOT NULL, title TEXT NOT NULL,
+    type TEXT NOT NULL, from_value INTEGER NOT NULL, to_value INTEGER NOT NULL,
+    change INTEGER NOT NULL, unit TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+def today() -> str:
+    return date.today().isoformat()
+
+
+def now() -> str:
+    return datetime.now().replace(microsecond=0).isoformat(sep=" ")
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+# ---------------------------------------------------------------- converters
+def _iso_date(v) -> str:
+    if v is None or v == "":
+        return ""
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    try:
+        return date.fromisoformat(str(v).strip()[:10]).isoformat()
+    except ValueError:
+        return ""
+
+
+def _iso_dt(v) -> str:
+    if v is None or v == "":
+        return ""
+    if isinstance(v, datetime):
+        return v.replace(microsecond=0).isoformat(sep=" ")
+    if isinstance(v, date):
+        return datetime(v.year, v.month, v.day).isoformat(sep=" ")
+    s = str(v).strip().replace("T", " ")
+    try:
+        return datetime.fromisoformat(s).replace(microsecond=0).isoformat(sep=" ")
+    except ValueError:
+        return ""
+
+
+def _int(v, default=0) -> int:
+    try:
+        return int(round(float(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    return str(v).strip().lower() in ("true", "yes", "1", "y")
+
+
+def _str(v) -> str:
+    return "" if v is None else str(v)
+
+
+# ---------------------------------------------------------------- models
+@dataclass
+class Item:
+    id: str
+    type: str
+    title: str
+    status: str = "Active"
+    current: int = 0
+    total: int = 100
+    use_checklist: bool = False
+    notes: str = ""
+    created: str = field(default_factory=today)
+    started: str = ""
+    completed: str = ""
+    updated: str = field(default_factory=now)
+    pinned: bool = False
+
+    @property
+    def unit(self) -> str:
+        return UNITS.get(self.type, "")
+
+    @property
+    def fraction(self) -> float:
+        if self.total <= 0:
+            return 0.0
+        return max(0.0, min(1.0, self.current / self.total))
+
+    @property
+    def percent(self) -> int:
+        # floor, so 99.6% is never shown as 100% before it is really done
+        return int(self.fraction * 100)
+
+
+@dataclass
+class Task:
+    id: str
+    item_id: str
+    text: str
+    done: bool = False
+    created: str = field(default_factory=today)
+    done_on: str = ""
+
+
+@dataclass
+class LogEntry:
+    timestamp: str
+    item_id: str
+    title: str
+    type: str
+    from_: int
+    to: int
+    change: int
+    unit: str
+
+
+# ---------------------------------------------------------------- store
+def _connect(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(path, timeout=5)
+    try:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA journal_mode=DELETE")   # one self-contained file: safe to copy
+    except BaseException:
+        con.close()      # never leave the file open (Windows couldn't rename a damaged file)
+        raise
+    return con
+
+
+def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Raw rows of a tracker database. Raises sqlite3.DatabaseError if it isn't one."""
+    con = _connect(path)
+    try:
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"items", "tasks", "log"} <= names:
+            raise sqlite3.DatabaseError("not a tracker database")
+        items = [dict(r) for r in con.execute("SELECT * FROM items ORDER BY position")]
+        tasks = [dict(r) for r in con.execute("SELECT * FROM tasks ORDER BY position")]
+        log = [dict(r) | {"from": r["from_value"], "to": r["to_value"]}
+               for r in con.execute("SELECT * FROM log ORDER BY seq")]
+        return items, tasks, log
+    finally:
+        con.close()
+
+
+def db_summary(path: str) -> dict | None:
+    """{'items': n, 'tasks': n, 'log': n, 'updated': latest change} for a database file, or None."""
+    try:
+        items, tasks, log = _read_db(path)
+    except (sqlite3.Error, OSError):
+        return None
+    latest = max([_str(i.get("updated")) for i in items] + [_str(e.get("timestamp")) for e in log] + [""])
+    return {"items": len(items), "tasks": len(tasks), "log": len(log), "updated": latest}
+
+
+def _read_old_excel(path: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """Rows of the old Excel file (sheets Items / Tasks / Log, read by header name)."""
+    from openpyxl import load_workbook     # only needed for the one-time import
+    wb = load_workbook(path, data_only=True)
+    out = []
+    for sheet in ("Items", "Tasks", "Log"):
+        rows = []
+        if sheet in wb.sheetnames:
+            it = wb[sheet].iter_rows(values_only=True)
+            header = next(it, None) or ()
+            keys = [_str(h).strip().lower() for h in header]
+            for values in it:
+                if values is None or all(v in (None, "") for v in values):
+                    continue
+                rows.append({k: v for k, v in zip(keys, values) if k})
+        out.append(rows)
+    wb.close()
+    return out[0], out[1], out[2]
+
+
+class Store:
+    def __init__(self, path: str, mirror_dir: str = ""):
+        """path: the main database file (data/tracker.db).
+        mirror_dir: optional folder that keeps an identical copy (e.g. Google Drive)."""
+        self.path = os.path.abspath(path)
+        self.folder = os.path.dirname(self.path)
+        self.backup_dir = os.path.join(self.folder, "backups")
+        self.mirror_dir = os.path.abspath(mirror_dir) if mirror_dir else ""
+        self.items: list[Item] = []
+        self.tasks: list[Task] = []
+        self.log: list[LogEntry] = []
+        self.dirty = False          # True when changes are waiting to be written
+        self.save_error = ""        # last save problem
+        self.load_warning = ""      # set if a damaged file had to be set aside
+        self.load_note = ""         # one-time info, e.g. "imported from Excel"
+        self.mirror_pending = False  # True when the mirror still has to be brought up to date
+        self.mirror_error = ""
+        self.mirror_synced = ""     # time of the last successful mirror update / check
+        os.makedirs(self.folder, exist_ok=True)
+
+        old_excel = os.path.join(self.folder, OLD_EXCEL_NAME)
+        if os.path.exists(self.path):
+            self._load_db()
+        elif os.path.exists(old_excel):
+            self._import_excel(old_excel)
+        elif self.mirror_path and db_summary(self.mirror_path):
+            # new PC / lost main copy: start from the mirror
+            shutil.copyfile(self.mirror_path, self.path)
+            self._load_db()
+            self.load_note = f"Your data was restored from the backup copy in:\n{self.mirror_dir}"
+        else:
+            self.dirty = True
+            self.save()
+        if self.dirty:
+            self.save()
+        self._daily_backup()
+        self.sync_mirror()
+
+    # ------------------------------------------------------------ load/save
+    @property
+    def mirror_path(self) -> str:
+        return os.path.join(self.mirror_dir, DB_NAME) if self.mirror_dir else ""
+
+    def _load_db(self):
+        try:
+            self._ingest(*_read_db(self.path))
+        except sqlite3.DatabaseError as exc:   # damaged / not a database
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            bad = self.path.replace(".db", f"_damaged_{stamp}.db")
+            shutil.move(self.path, bad)
+            self.items, self.tasks, self.log = [], [], []
+            self.load_warning = (f"The database could not be read ({exc}).\n"
+                                 f"It was kept as:\n{bad}\nA new empty database was created; "
+                                 f"you can restore from the backups folder or the backup copy.")
+            self.dirty = True
+
+    def _import_excel(self, path: str):
+        """One-time move from the old Excel file. The Excel file is renamed, never deleted."""
+        self._ingest(*_read_old_excel(path))
+        self.dirty = True
+        if not self.save():
+            raise RuntimeError(f"Could not create the database: {self.save_error}")
+        check = Store.__new__(Store)       # read it back and compare before touching the Excel file
+        check.items, check.tasks, check.log, check.dirty = [], [], [], False
+        check._ingest(*_read_db(self.path))
+        if (check.items, check.tasks, check.log) != (self.items, self.tasks, self.log):
+            os.remove(self.path)
+            raise RuntimeError("The database copy didn't match the Excel file; nothing was changed.")
+        target = os.path.join(self.folder, OLD_EXCEL_DONE)
+        if os.path.exists(target):
+            target = target.replace(".xlsx", f"_{datetime.now():%Y%m%d-%H%M%S}.xlsx")
+        moved = (f"Your data ({len(self.items)} items, {len(self.tasks)} checklist steps, "
+                 f"{len(self.log)} history entries) was moved from Excel into the new database.\n")
+        try:
+            os.replace(path, target)
+            self.load_note = moved + f"The old Excel file was kept as {os.path.basename(target)}."
+        except OSError:      # e.g. open in Excel: leave it where it is (the database is used from now on)
+            self.load_note = moved + "The old Excel file was left in place; it isn't used any more."
+
+    def _ingest(self, item_rows, task_rows, log_rows):
+        """Turn raw rows (from the database or the old Excel file) into objects, tolerantly."""
+        for row in item_rows:
+            if not row.get("id") or not row.get("title"):
+                continue
+            typ = _str(row.get("type")).strip().title()
+            typ = typ if typ in TYPES else "Project"
+            status = _str(row.get("status")).strip().title()
+            status = status if status in STATUSES else "Active"
+            total = 100 if typ == "Project" else max(1, _int(row.get("total"), 1))
+            self.items.append(Item(
+                id=_str(row["id"]), type=typ, title=_str(row["title"]).strip(),
+                status=status,
+                current=max(0, min(total, _int(row.get("current")))),
+                total=total,
+                pinned=_bool(row.get("pinned")),
+                use_checklist=_bool(row.get("use_checklist")),
+                notes=_str(row.get("notes")),
+                created=_iso_date(row.get("created")) or today(),
+                started=_iso_date(row.get("started")),
+                completed=_iso_date(row.get("completed")),
+                updated=_iso_dt(row.get("updated")) or now(),
+            ))
+        ids = {i.id for i in self.items}
+        for row in task_rows:
+            if not row.get("id") or _str(row.get("item_id")) not in ids:
+                continue
+            self.tasks.append(Task(
+                id=_str(row["id"]), item_id=_str(row["item_id"]),
+                text=_str(row.get("text")).strip(), done=_bool(row.get("done")),
+                created=_iso_date(row.get("created")) or today(),
+                done_on=_iso_date(row.get("done_on")),
+            ))
+        for row in log_rows:
+            ts = _iso_dt(row.get("timestamp"))
+            if not ts:
+                continue
+            self.log.append(LogEntry(
+                timestamp=ts, item_id=_str(row.get("item_id")),
+                title=_str(row.get("title")), type=_str(row.get("type")),
+                from_=_int(row.get("from")), to=_int(row.get("to")),
+                change=_int(row.get("change")), unit=_str(row.get("unit")),
+            ))
+        # checklist-mode items: make progress match the ticked steps (older versions could let them drift)
+        for it in self.items:
+            value = self._checklist_value(it)
+            if value is not None and value != it.current:
+                it.current = value
+                if value >= it.total and it.status != "Completed":
+                    it.status, it.completed = "Completed", it.completed or today()
+                elif value < it.total and it.status == "Completed":
+                    it.status, it.completed = "Active", ""
+                self.dirty = True
+
+    def save(self) -> bool:
+        """Write everything to the main database in one transaction (all or nothing),
+        then bring the mirror up to date. Returns False (and keeps dirty) if it failed."""
+        try:
+            con = _connect(self.path)
+            try:
+                con.executescript(SCHEMA)
+                with con:      # one transaction
+                    con.execute("DELETE FROM items")
+                    con.execute("DELETE FROM tasks")
+                    con.execute("DELETE FROM log")
+                    con.executemany(
+                        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [(i.id, n, i.type, i.title, i.status, i.current, i.total, int(i.use_checklist),
+                          i.notes, i.created, i.started, i.completed, i.updated, int(i.pinned))
+                         for n, i in enumerate(self.items)])
+                    con.executemany(
+                        "INSERT INTO tasks VALUES (?,?,?,?,?,?,?)",
+                        [(t.id, n, t.item_id, t.text, int(t.done), t.created, t.done_on)
+                         for n, t in enumerate(self.tasks)])
+                    con.executemany(
+                        "INSERT INTO log VALUES (?,?,?,?,?,?,?,?,?)",
+                        [(n, e.timestamp, e.item_id, e.title, e.type, e.from_, e.to, e.change, e.unit)
+                         for n, e in enumerate(self.log)])
+                    con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (SCHEMA_VERSION,))
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError) as exc:
+            self.dirty = True
+            self.save_error = f"Could not save: {exc}"
+            return False
+        self.dirty = False
+        self.save_error = ""
+        self.mirror_pending = bool(self.mirror_dir)
+        self.sync_mirror()
+        return True
+
+    # ------------------------------------------------------------ mirror (e.g. Google Drive)
+    def set_mirror(self, folder: str) -> bool:
+        """Use a new mirror folder ('' = none) and copy the main database there now."""
+        self.mirror_dir = os.path.abspath(folder) if folder else ""
+        self.mirror_error = ""
+        self.mirror_synced = ""
+        self.mirror_pending = bool(self.mirror_dir)
+        return self.sync_mirror()
+
+    def sync_mirror(self) -> bool:
+        """Make the mirror identical to the main database. The main copy always wins:
+        whatever differs in the mirror is replaced. Returns True when the mirror is up to date."""
+        if not self.mirror_dir:
+            self.mirror_pending, self.mirror_error = False, ""
+            return True
+        if self.dirty:                # main copy not saved yet: never copy an older state
+            self.mirror_pending = True
+            return False
+        target = self.mirror_path
+        tmp = target + ".tmp"
+        try:
+            if not os.path.isdir(self.mirror_dir):
+                raise FileNotFoundError(f"folder not found: {self.mirror_dir}")
+            if not (os.path.exists(target) and filecmp.cmp(self.path, target, shallow=False)):
+                shutil.copyfile(self.path, tmp)
+                os.replace(tmp, target)        # atomic: the mirror is never half-written
+                if not filecmp.cmp(self.path, target, shallow=False):
+                    raise OSError("the copy doesn't match")
+        except OSError as exc:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            self.mirror_pending = True
+            self.mirror_error = ("the backup folder isn't available right now"
+                                 if isinstance(exc, FileNotFoundError) else (exc.strerror or str(exc)))
+            return False
+        self.mirror_pending, self.mirror_error = False, ""
+        self.mirror_synced = now()
+        return True
+
+    def restore_from(self, source: str):
+        """Replace the main database with another tracker database (e.g. the mirror copy).
+        The current main database is first kept in backups/. Raises ValueError if source isn't valid."""
+        if not db_summary(source):
+            raise ValueError("That file isn't a tracker database.")
+        # take the new data first: the safety backup below must never overwrite the source
+        shutil.copyfile(source, self.path + ".tmp")
+        if not self.dirty or self.save():
+            os.makedirs(self.backup_dir, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            keep, n = os.path.join(self.backup_dir, f"tracker_before_restore_{stamp}.db"), 1
+            while os.path.exists(keep):
+                n += 1
+                keep = os.path.join(self.backup_dir, f"tracker_before_restore_{stamp}_{n}.db")
+            shutil.copyfile(self.path, keep)
+        os.replace(self.path + ".tmp", self.path)
+        self.items, self.tasks, self.log = [], [], []
+        self.dirty = False
+        self._load_db()
+        if self.dirty:
+            self.save()
+        self.mirror_pending = bool(self.mirror_dir)
+        self.sync_mirror()
+
+    def _daily_backup(self):
+        """Keep one copy per day in data/backups, newest KEEP_BACKUPS only (old .xlsx backups are left alone)."""
+        try:
+            os.makedirs(self.backup_dir, exist_ok=True)
+            target = os.path.join(self.backup_dir, f"tracker_{today()}.db")
+            if not os.path.exists(target) and os.path.exists(self.path):
+                shutil.copyfile(self.path, target)
+            files = sorted(f for f in os.listdir(self.backup_dir)
+                           if f.startswith("tracker_20") and f.endswith(".db"))
+            for old in files[:-KEEP_BACKUPS]:
+                os.remove(os.path.join(self.backup_dir, old))
+        except OSError:
+            pass  # a backup problem must never stop the app
+
+    def _commit(self):
+        self.dirty = True
+        self.save()
+
+    # ------------------------------------------------------------ queries
+    def get(self, item_id: str) -> Item | None:
+        return next((i for i in self.items if i.id == item_id), None)
+
+    def items_by(self, status: str, type_: str | None = None) -> list[Item]:
+        out = [i for i in self.items if i.status == status and (not type_ or i.type == type_)]
+        if status == "Completed":
+            out.sort(key=lambda i: (i.completed, i.updated), reverse=True)
+        elif status == "Planned":
+            out.sort(key=lambda i: i.created)
+        else:
+            out.sort(key=lambda i: i.updated, reverse=True)
+        out.sort(key=lambda i: not i.pinned)   # stable: pinned first, same order inside
+        return out
+
+    def count(self, status: str) -> int:
+        return sum(1 for i in self.items if i.status == status)
+
+    def tasks_for(self, item_id: str) -> list[Task]:
+        return [t for t in self.tasks if t.item_id == item_id]
+
+    def stats(self) -> dict:
+        d = date.today()
+        week_start = (d - timedelta(days=d.weekday())).isoformat()
+        year = str(d.year)
+        pages = [e for e in self.log if e.type == "Book" and e.unit == "pages" and e.change > 0]
+        pages_week = sum(e.change for e in pages if e.timestamp[:10] >= week_start)
+        pages_today = sum(e.change for e in pages if e.timestamp[:10] == d.isoformat())
+        return {
+            "active": self.count("Active"),
+            "planned": self.count("Planned"),
+            "pages_week": pages_week,
+            "pages_today": pages_today,
+            "completed_year": sum(1 for i in self.items
+                                  if i.status == "Completed" and i.completed[:4] == year),
+            "year": d.year,
+        }
+
+    # ------------------------------------------------------------ items
+    @staticmethod
+    def _total(type_: str, total) -> int:
+        """Validated total for a type (projects are always 100)."""
+        if type_ not in TYPES:
+            raise ValueError(f"Unknown type {type_}")
+        return 100 if type_ == "Project" else max(1, int(total))
+
+    def add_item(self, type_: str, title: str, total: int = 100, current: int = 0,
+                 status: str = "Active", notes: str = "", use_checklist: bool = False) -> Item:
+        title = title.strip()
+        if not title:
+            raise ValueError("Title is required")
+        total = self._total(type_, total)
+        status = status if status in ("Active", "Planned") else "Active"
+        it = Item(id=new_id(), type=type_, title=title, status=status, total=total,
+                  notes=notes.strip(), use_checklist=bool(use_checklist))
+        if status == "Active":
+            it.started = today()
+        self.items.append(it)
+        current = 0 if it.use_checklist else max(0, min(int(current), total))
+        if current:
+            self._apply_progress(it, current, log=False)
+        self._commit()
+        return it
+
+    def update_item(self, item_id: str, *, type_: str, title: str, total: int,
+                    current: int, notes: str, use_checklist: bool | None = None) -> bool:
+        """Edit details (and optionally the progress mode). Returns True if the edit completed the item.
+        In checklist mode `current` is ignored: progress comes from the steps."""
+        it = self.get(item_id)
+        if not it:
+            return False
+        title = title.strip()
+        if not title:
+            raise ValueError("Title is required")
+        it.total = self._total(type_, total)
+        it.type = type_
+        it.title = title
+        it.notes = notes.strip()
+        switched = use_checklist is not None and bool(use_checklist) != it.use_checklist
+        if use_checklist is not None:
+            it.use_checklist = bool(use_checklist)
+        it.current = min(it.current, it.total)
+        value = self._mode_value(it, switched, current)
+        if it.status == "Completed" and value < it.total:
+            it.status = "Active"   # e.g. the total was raised on a finished item
+            it.completed = ""
+        done = self._apply_progress(it, value)
+        self._touch(it)
+        self._commit()
+        return done
+
+    def delete_item(self, item_id: str):
+        self.items = [i for i in self.items if i.id != item_id]
+        self.tasks = [t for t in self.tasks if t.item_id != item_id]
+        self._commit()
+
+    def set_progress(self, item_id: str, value: int) -> bool:
+        """Set current progress. Returns True if this update completed the item."""
+        it = self.get(item_id)
+        if not it:
+            return False
+        done = self._apply_progress(it, value)
+        self._commit()
+        return done
+
+    def _apply_progress(self, it: Item, value: int, log: bool = True) -> bool:
+        value = max(0, min(int(value), it.total))
+        old = it.current
+        if value != old:
+            it.current = value
+            self._touch(it)
+            if log:
+                self.log.append(LogEntry(now(), it.id, it.title, it.type, old, value, value - old,
+                                         CHECKLIST_UNIT if it.use_checklist else it.unit))
+        if it.status == "Planned" and value > 0:
+            it.status = "Active"
+            it.started = it.started or today()
+        if value >= it.total and it.status != "Completed":
+            it.status = "Completed"
+            it.completed = today()
+            it.started = it.started or today()
+            it.pinned = False      # finished items don't stay pinned
+            return True
+        return False
+
+    def set_pinned(self, item_id: str, on: bool):
+        """Pinned items are listed first in their section. Doesn't change 'updated'."""
+        it = self.get(item_id)
+        if it and it.pinned != bool(on):
+            it.pinned = bool(on)
+            self._commit()
+
+    def start_item(self, item_id: str):
+        it = self.get(item_id)
+        if it and it.status == "Planned":
+            it.status = "Active"
+            it.started = it.started or today()
+            self._touch(it)
+            self._commit()
+
+    def plan_item(self, item_id: str):
+        it = self.get(item_id)
+        if it and it.status == "Active":
+            it.status = "Planned"
+            self._touch(it)
+            self._commit()
+
+    def complete_item(self, item_id: str):
+        it = self.get(item_id)
+        if not it or it.status == "Completed":
+            return
+        if it.use_checklist:            # finishing means every step is done
+            for t in self.tasks_for(it.id):
+                if not t.done:
+                    t.done, t.done_on = True, today()
+        self._apply_progress(it, it.total)
+        it.status = "Completed"
+        it.completed = it.completed or today()
+        it.pinned = False
+        self._touch(it)
+        self._commit()
+
+    def reopen_item(self, item_id: str):
+        it = self.get(item_id)
+        if it and it.status == "Completed":
+            it.status = "Active"
+            it.completed = ""
+            self._touch(it)
+            self._commit()
+
+    def _mode_value(self, it: Item, switched: bool, current: int) -> int:
+        """Progress an item should have after an edit or a mode change."""
+        if not it.use_checklist:
+            return max(0, min(int(current), it.total))
+        value = self._checklist_value(it)
+        if value is not None:
+            return value
+        # checklist with no steps yet: start from 0 when switching (unless it was finished)
+        return 0 if switched and it.status != "Completed" else it.current
+
+    def set_use_checklist(self, item_id: str, on: bool) -> bool:
+        """Switch the progress mode. Returns True if that completed the item."""
+        it = self.get(item_id)
+        if not it or it.use_checklist == bool(on):
+            return False
+        it.use_checklist = bool(on)
+        value = self._mode_value(it, True, it.current)
+        if it.status == "Completed" and value < it.total:
+            it.status, it.completed = "Active", ""
+        done = self._apply_progress(it, value)
+        self._touch(it)
+        self._commit()
+        return done
+
+    @staticmethod
+    def _touch(it: Item):
+        it.updated = now()
+
+    # ------------------------------------------------------------ tasks
+    def add_task(self, item_id: str, text: str) -> Task | None:
+        text = text.strip()
+        it = self.get(item_id)
+        if not text or not it:
+            return None
+        t = Task(id=new_id(), item_id=item_id, text=text)
+        self.tasks.append(t)
+        self._sync_checklist(it)
+        self._commit()
+        return t
+
+    def set_task_done(self, task_id: str, done: bool) -> bool:
+        """Returns True if this change completed the parent item."""
+        t = next((t for t in self.tasks if t.id == task_id), None)
+        if not t:
+            return False
+        t.done = bool(done)
+        t.done_on = today() if done else ""
+        it = self.get(t.item_id)
+        completed = self._sync_checklist(it) if it else False
+        self._commit()
+        return completed
+
+    def rename_task(self, task_id: str, text: str):
+        text = text.strip()
+        t = next((t for t in self.tasks if t.id == task_id), None)
+        if t and text:
+            t.text = text
+            self._commit()
+
+    def delete_task(self, task_id: str) -> bool:
+        t = next((t for t in self.tasks if t.id == task_id), None)
+        if not t:
+            return False
+        self.tasks.remove(t)
+        it = self.get(t.item_id)
+        completed = self._sync_checklist(it) if it else False
+        self._commit()
+        return completed
+
+    def checklist_drives(self, it: Item) -> bool:
+        """True when the item is in checklist mode."""
+        return it.use_checklist
+
+    def _checklist_value(self, it: Item) -> int | None:
+        """Progress from ticked steps, or None if not in checklist mode / no steps yet."""
+        ts = self.tasks_for(it.id) if it.use_checklist else []
+        if not ts:
+            return None
+        done = sum(t.done for t in ts)
+        if done == len(ts):
+            return it.total
+        # never reach the total (= completed) before every step is ticked, even with a small total
+        return min(it.total - 1, round(done * it.total / len(ts)))
+
+    def _sync_checklist(self, it: Item) -> bool:
+        """In checklist mode, progress = share of completed steps."""
+        value = self._checklist_value(it)
+        if value is None:
+            return False
+        if it.status == "Completed" and value < it.total:
+            it.status = "Active"      # a step was un-ticked / added: back in progress
+            it.completed = ""
+        return self._apply_progress(it, value)

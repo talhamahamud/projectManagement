@@ -15,6 +15,7 @@ that file to tracker_excel_before_database.xlsx, so the old data is never delete
 """
 from __future__ import annotations
 
+import dataclasses
 import filecmp
 import os
 import shutil
@@ -23,10 +24,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-TYPES = ("Project", "Book", "Course", "Surah", "Screen")
 STATUSES = ("Active", "Planned", "Completed")
-UNITS = {"Project": "%", "Book": "pages", "Course": "lessons", "Surah": "ayahs",
-         "Screen": "episodes"}
 # Every item has one progress mode (the `use_checklist` column):
 #   numbers   -> current/total are typed in (Update dialog)
 #   checklist -> progress = ticked steps / all steps x total (Plan/Completed window)
@@ -35,7 +33,7 @@ CHECKLIST_UNIT = "checklist"     # log unit for checklist-driven changes (kept o
 DB_NAME = "tracker.db"
 OLD_EXCEL_NAME = "tracker.xlsx"                          # before 2026-12-20 the data lived here
 OLD_EXCEL_DONE = "tracker_excel_before_database.xlsx"   # ...and is renamed to this after import
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"      # 2: track types are data (table `types`) instead of five fixed ones
 KEEP_BACKUPS = 14
 
 SCHEMA = """
@@ -52,7 +50,42 @@ CREATE TABLE IF NOT EXISTS log (
     type TEXT NOT NULL, from_value INTEGER NOT NULL, to_value INTEGER NOT NULL,
     change INTEGER NOT NULL, unit TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS types (
+    key TEXT PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL,
+    unit TEXT NOT NULL, percent INTEGER NOT NULL, total_label TEXT NOT NULL, current_label TEXT NOT NULL,
+    add_label TEXT NOT NULL, set_label TEXT NOT NULL, title_hint TEXT NOT NULL, quick_steps TEXT NOT NULL);
 """
+TYPE_COLS = ("key", "name", "color", "unit", "percent", "total_label", "current_label",
+             "add_label", "set_label", "title_hint", "quick_steps")
+# colours offered for track types (VS Code Dark+ syntax colours); green is kept for "completed"
+TYPE_COLORS = ("#3794FF", "#4EC9B0", "#C586C0", "#DCDCAA", "#F48771", "#9CDCFE",
+               "#CE9178", "#D7BA7D", "#B5CEA8", "#D16969", "#4FC1FF", "#E2C08D",
+               "#C9A0FF", "#FFB86C", "#F2A0D8", "#8AA8FF", "#FF7A90", "#A8B8C8")
+# every track type has its own colour: no two types may share one (checked case-insensitively)
+
+
+def norm_color(c) -> str:
+    """'#ab12cd' -> '#AB12CD'; anything that isn't #RRGGBB -> ''."""
+    c = _str(c).strip().upper()
+    if len(c) == 7 and c[0] == "#" and all(ch in "0123456789ABCDEF" for ch in c[1:]):
+        return c
+    return ""
+
+
+def free_color(used) -> str:
+    """First palette colour not in `used`; past the palette, generate new distinct ones."""
+    used = {norm_color(u) for u in used}
+    for c in TYPE_COLORS:
+        if c not in used:
+            return c
+    import colorsys
+    n = 0
+    while True:            # golden-angle hues, soft enough for the dark theme
+        r, g, b = colorsys.hls_to_rgb(((n * 137.508) % 360) / 360, 0.70, 0.55)
+        c = "#%02X%02X%02X" % (round(r * 255), round(g * 255), round(b * 255))
+        if c not in used:
+            return c
+        n += 1
 
 
 def today() -> str:
@@ -116,6 +149,67 @@ def _str(v) -> str:
 
 # ---------------------------------------------------------------- models
 @dataclass
+class TrackType:
+    """A kind of thing to track (Project, Book, ... or one the user made). Items refer to it by `key`,
+    so renaming a type never touches its items. Empty labels are filled in from `unit`."""
+    key: str
+    name: str
+    color: str = "#3794FF"
+    unit: str = "steps"          # plural word, e.g. "pages"; "%" for percent types
+    percent: bool = False        # True: always out of 100 (like Project)
+    total_label: str = ""        # e.g. "Total pages"
+    current_label: str = ""      # e.g. "Pages already read"
+    add_label: str = ""          # e.g. "Pages read today"
+    set_label: str = ""          # e.g. "Or set current page"
+    title_hint: str = ""         # placeholder for the title, e.g. "e.g. Atomic Habits"
+    quick_steps: str = "1, 5, 10"
+
+    @property
+    def unit_word(self) -> str:
+        return "%" if self.percent else (self.unit.strip() or "steps")
+
+    def text(self, which: str) -> str:
+        """Label to show, with a sensible default when the user left it empty."""
+        u = self.unit_word
+        cap = u[:1].upper() + u[1:]
+        default = {
+            "total": "" if self.percent else f"Total {u}",
+            "current": "Current progress (%)" if self.percent else f"{cap} already done",
+            "add": "Progress made today" if self.percent else f"{cap} done today",
+            "set": "Or set total progress" if self.percent else f"Or set {u} done",
+            "hint": f"e.g. My {self.name.lower()}",
+        }[which]
+        own = {"total": self.total_label, "current": self.current_label, "add": self.add_label,
+               "set": self.set_label, "hint": self.title_hint}[which].strip()
+        return own or default
+
+    def steps(self) -> list[int]:
+        out = []
+        for part in self.quick_steps.replace(";", ",").replace(" ", ",").split(","):
+            n = _int(part, 0) if part.strip() else 0
+            if n > 0 and n not in out:
+                out.append(n)
+        return out[:5] or [1, 5, 10]
+
+
+# the five types the app started with; seeded into every new database (their keys never change)
+BUILTIN_TYPES = (
+    TrackType("Project", "Project", "#3794FF", "%", True, "", "Current progress (%)", "Progress made today",
+              "Or set total progress", "e.g. Portfolio website", "5, 10, 25"),
+    TrackType("Book", "Book", "#4EC9B0", "pages", False, "Total pages", "Pages already read",
+              "Pages read today", "Or set current page", "e.g. Atomic Habits", "5, 10, 25"),
+    TrackType("Course", "Course", "#C586C0", "lessons", False, "Total lessons / modules", "Lessons already done",
+              "Lessons done today", "Or set lessons completed", "e.g. Machine Learning Specialization", "1, 2, 5"),
+    TrackType("Surah", "Surah", "#DCDCAA", "ayahs", False, "Total ayahs", "Ayahs already done",
+              "Ayahs done today", "Or set ayahs completed", "Type a surah name or number, e.g. Al-Mulk or 67",
+              "1, 5, 10"),
+    TrackType("Screen", "Screen", "#F48771", "episodes", False, "Total episodes", "Watched up to (episode)",
+              "Episodes watched today", "Or set episode watched up to", "e.g. Breaking Bad, Attack on Titan",
+              "1, 2, 5"),
+)
+
+
+@dataclass
 class Item:
     id: str
     type: str
@@ -130,10 +224,6 @@ class Item:
     completed: str = ""
     updated: str = field(default_factory=now)
     pinned: bool = False
-
-    @property
-    def unit(self) -> str:
-        return UNITS.get(self.type, "")
 
     @property
     def fraction(self) -> float:
@@ -181,7 +271,7 @@ def _connect(path: str) -> sqlite3.Connection:
     return con
 
 
-def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict]]:
+def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     """Raw rows of a tracker database. Raises sqlite3.DatabaseError if it isn't one."""
     con = _connect(path)
     try:
@@ -192,7 +282,9 @@ def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict]]:
         tasks = [dict(r) for r in con.execute("SELECT * FROM tasks ORDER BY position")]
         log = [dict(r) | {"from": r["from_value"], "to": r["to_value"]}
                for r in con.execute("SELECT * FROM log ORDER BY seq")]
-        return items, tasks, log
+        types = ([dict(r) for r in con.execute("SELECT * FROM types ORDER BY position")]
+                 if "types" in names else [])
+        return items, tasks, log, types
     finally:
         con.close()
 
@@ -200,7 +292,7 @@ def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict]]:
 def db_summary(path: str) -> dict | None:
     """{'items': n, 'tasks': n, 'log': n, 'updated': latest change} for a database file, or None."""
     try:
-        items, tasks, log = _read_db(path)
+        items, tasks, log, _ = _read_db(path)
     except (sqlite3.Error, OSError):
         return None
     latest = max([_str(i.get("updated")) for i in items] + [_str(e.get("timestamp")) for e in log] + [""])
@@ -224,7 +316,7 @@ def _read_old_excel(path: str) -> tuple[list[dict], list[dict], list[dict]]:
                 rows.append({k: v for k, v in zip(keys, values) if k})
         out.append(rows)
     wb.close()
-    return out[0], out[1], out[2]
+    return out[0], out[1], out[2], []
 
 
 class Store:
@@ -238,6 +330,7 @@ class Store:
         self.items: list[Item] = []
         self.tasks: list[Task] = []
         self.log: list[LogEntry] = []
+        self.types: list[TrackType] = []
         self.dirty = False          # True when changes are waiting to be written
         self.save_error = ""        # last save problem
         self.load_warning = ""      # set if a damaged file had to be set aside
@@ -258,6 +351,7 @@ class Store:
             self._load_db()
             self.load_note = f"Your data was restored from the backup copy in:\n{self.mirror_dir}"
         else:
+            self.types = [dataclasses.replace(t) for t in BUILTIN_TYPES]
             self.dirty = True
             self.save()
         if self.dirty:
@@ -277,7 +371,7 @@ class Store:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             bad = self.path.replace(".db", f"_damaged_{stamp}.db")
             shutil.move(self.path, bad)
-            self.items, self.tasks, self.log = [], [], []
+            self.items, self.tasks, self.log, self.types = [], [], [], [dataclasses.replace(t) for t in BUILTIN_TYPES]
             self.load_warning = (f"The database could not be read ({exc}).\n"
                                  f"It was kept as:\n{bad}\nA new empty database was created; "
                                  f"you can restore from the backups folder or the backup copy.")
@@ -290,9 +384,9 @@ class Store:
         if not self.save():
             raise RuntimeError(f"Could not create the database: {self.save_error}")
         check = Store.__new__(Store)       # read it back and compare before touching the Excel file
-        check.items, check.tasks, check.log, check.dirty = [], [], [], False
+        check.items, check.tasks, check.log, check.types, check.dirty = [], [], [], [], False
         check._ingest(*_read_db(self.path))
-        if (check.items, check.tasks, check.log) != (self.items, self.tasks, self.log):
+        if (check.items, check.tasks, check.log, check.types) != (self.items, self.tasks, self.log, self.types):
             os.remove(self.path)
             raise RuntimeError("The database copy didn't match the Excel file; nothing was changed.")
         target = os.path.join(self.folder, OLD_EXCEL_DONE)
@@ -306,16 +400,29 @@ class Store:
         except OSError:      # e.g. open in Excel: leave it where it is (the database is used from now on)
             self.load_note = moved + "The old Excel file was left in place; it isn't used any more."
 
-    def _ingest(self, item_rows, task_rows, log_rows):
+    def _ingest(self, item_rows, task_rows, log_rows, type_rows=()):
         """Turn raw rows (from the database or the old Excel file) into objects, tolerantly."""
+        for row in type_rows:
+            key = _str(row.get("key")).strip()
+            if not key or any(t.key == key for t in self.types):
+                continue
+            self.types.append(TrackType(
+                key=key, name=_str(row.get("name")).strip() or key, color=_str(row.get("color")) or TYPE_COLORS[0],
+                unit=_str(row.get("unit")), percent=_bool(row.get("percent")),
+                total_label=_str(row.get("total_label")), current_label=_str(row.get("current_label")),
+                add_label=_str(row.get("add_label")), set_label=_str(row.get("set_label")),
+                title_hint=_str(row.get("title_hint")), quick_steps=_str(row.get("quick_steps")) or "1, 5, 10"))
+        if not self.types:            # databases from before types were data, and the old Excel file
+            self.types = [dataclasses.replace(t) for t in BUILTIN_TYPES]
+            self.dirty = True
+        self._unique_colors()
         for row in item_rows:
             if not row.get("id") or not row.get("title"):
                 continue
-            typ = _str(row.get("type")).strip().title()
-            typ = typ if typ in TYPES else "Project"
+            typ = self._type_key_for(_str(row.get("type")).strip())
             status = _str(row.get("status")).strip().title()
             status = status if status in STATUSES else "Active"
-            total = 100 if typ == "Project" else max(1, _int(row.get("total"), 1))
+            total = 100 if self.type_of(typ).percent else max(1, _int(row.get("total"), 1))
             self.items.append(Item(
                 id=_str(row["id"]), type=typ, title=_str(row["title"]).strip(),
                 status=status,
@@ -360,6 +467,34 @@ class Store:
                     it.status, it.completed = "Active", ""
                 self.dirty = True
 
+    def _unique_colors(self):
+        """Give every type its own colour: the first type keeps a colour, later duplicates get a free one."""
+        seen = set()
+        for t in self.types:
+            c = norm_color(t.color)
+            if not c or c in seen:
+                c = free_color(seen | {norm_color(x.color) for x in self.types})
+                self.dirty = True
+            if c != t.color:
+                t.color = c
+                self.dirty = True
+            seen.add(c)
+
+    def _type_key_for(self, raw: str) -> str:
+        """Type key for a stored value: exact key, else a case-insensitive key/name match, else a new type
+        named after it (so nothing is ever lost), else the first type."""
+        if any(t.key == raw for t in self.types):
+            return raw
+        low = raw.lower()
+        for t in self.types:
+            if low and low in (t.key.lower(), t.name.lower()):
+                return t.key
+        if raw:
+            self.types.append(TrackType(raw, raw.title(), free_color(t.color for t in self.types)))
+            self.dirty = True
+            return raw
+        return self.types[0].key
+
     def save(self) -> bool:
         """Write everything to the main database in one transaction (all or nothing),
         then bring the mirror up to date. Returns False (and keeps dirty) if it failed."""
@@ -371,6 +506,12 @@ class Store:
                     con.execute("DELETE FROM items")
                     con.execute("DELETE FROM tasks")
                     con.execute("DELETE FROM log")
+                    con.execute("DELETE FROM types")
+                    con.executemany(
+                        "INSERT INTO types VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [(t.key, n, t.name, t.color, t.unit, int(t.percent), t.total_label, t.current_label,
+                          t.add_label, t.set_label, t.title_hint, t.quick_steps)
+                         for n, t in enumerate(self.types)])
                     con.executemany(
                         "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         [(i.id, n, i.type, i.title, i.status, i.current, i.total, int(i.use_checklist),
@@ -455,7 +596,7 @@ class Store:
                 keep = os.path.join(self.backup_dir, f"tracker_before_restore_{stamp}_{n}.db")
             shutil.copyfile(self.path, keep)
         os.replace(self.path + ".tmp", self.path)
-        self.items, self.tasks, self.log = [], [], []
+        self.items, self.tasks, self.log, self.types = [], [], [], []
         self.dirty = False
         self._load_db()
         if self.dirty:
@@ -480,6 +621,103 @@ class Store:
     def _commit(self):
         self.dirty = True
         self.save()
+
+    # ------------------------------------------------------------ track types
+    def type_of(self, key: str) -> TrackType:
+        t = next((t for t in self.types if t.key == key), None)
+        return t or TrackType(key, key or "Item", TYPE_COLORS[0])
+
+    def free_color(self, except_key: str = "") -> str:
+        """A colour no other type uses."""
+        return free_color(t.color for t in self.types if t.key != except_key)
+
+    def color_owner(self, color: str, except_key: str = "") -> TrackType | None:
+        c = norm_color(color)
+        return next((t for t in self.types if t.key != except_key and norm_color(t.color) == c), None)
+
+    def unit(self, it: Item) -> str:
+        return self.type_of(it.type).unit_word
+
+    def items_of_type(self, key: str) -> int:
+        return sum(1 for i in self.items if i.type == key)
+
+    def _clean_type(self, name: str, fields: dict, key: str = "") -> dict:
+        name = name.strip()
+        if not name:
+            raise ValueError("Please enter a name for the type.")
+        if any(t.name.lower() == name.lower() and t.key != key for t in self.types):
+            raise ValueError(f"There's already a type called “{name}”.")
+        out = {"name": name}
+        for k in TYPE_COLS[2:]:
+            if k in fields:
+                v = fields[k]
+                out[k] = bool(v) if k == "percent" else _str(v).strip()
+        if "color" in out:
+            c = norm_color(out["color"])
+            if not c:
+                raise ValueError("Please pick a colour.")
+            other = next((t for t in self.types if t.key != key and norm_color(t.color) == c), None)
+            if other:
+                raise ValueError(f"That colour is already used by “{other.name}”. Every type needs its own colour.")
+            out["color"] = c
+        if not out.get("percent", False) and "unit" in out and not out["unit"]:
+            raise ValueError("Please enter what you count, e.g. pages, episodes or km.")
+        return out
+
+    def add_type(self, name: str, **fields) -> TrackType:
+        """New track type. fields: color, unit, percent, total_label, current_label, add_label,
+        set_label, title_hint, quick_steps (all optional except unit for counted types)."""
+        f = self._clean_type(name, {"unit": "steps", **fields})
+        t = TrackType(key="t_" + new_id(), **f)
+        if "color" not in fields:
+            t.color = self.free_color()
+        self.types.append(t)
+        self._commit()
+        return t
+
+    def update_type(self, key: str, name: str, **fields) -> TrackType:
+        """Change a type's name/colour/wording. Switching to or from % rescales its items' progress."""
+        t = next((t for t in self.types if t.key == key), None)
+        if not t:
+            raise ValueError("That type doesn't exist any more.")
+        f = self._clean_type(name, fields, key)
+        was_percent = t.percent
+        for k, v in f.items():
+            setattr(t, k, v)
+        if t.percent != was_percent:
+            for it in self.items:
+                if it.type != key:
+                    continue
+                if t.percent:      # e.g. 30 / 300 pages -> 10 %
+                    it.current, it.total = min(100, round(it.fraction * 100)), 100
+                # from % to counted: keep "x of 100" (the user can set the real total in Edit)
+                if it.use_checklist:
+                    v = self._checklist_value(it)
+                    if v is not None:
+                        it.current = v
+        self._commit()
+        return t
+
+    def delete_type(self, key: str):
+        """Remove a type that no item uses. Raises ValueError otherwise (nothing is ever deleted with it)."""
+        n = self.items_of_type(key)
+        if n:
+            raise ValueError(f"{n} item{'s' if n != 1 else ''} still use this type. "
+                             "Change their type (Edit) or delete them first.")
+        if len(self.types) <= 1:
+            raise ValueError("You need at least one type.")
+        self.types = [t for t in self.types if t.key != key]
+        self._commit()
+
+    def move_type(self, key: str, step: int):
+        """Move a type up (-1) or down (+1) in the list."""
+        i = next((n for n, t in enumerate(self.types) if t.key == key), None)
+        if i is None:
+            return
+        j = max(0, min(len(self.types) - 1, i + step))
+        if i != j:
+            self.types.insert(j, self.types.pop(i))
+            self._commit()
 
     # ------------------------------------------------------------ queries
     def get(self, item_id: str) -> Item | None:
@@ -506,7 +744,7 @@ class Store:
         d = date.today()
         week_start = (d - timedelta(days=d.weekday())).isoformat()
         year = str(d.year)
-        pages = [e for e in self.log if e.type == "Book" and e.unit == "pages" and e.change > 0]
+        pages = [e for e in self.log if e.type == "Book" and e.unit != CHECKLIST_UNIT and e.change > 0]
         pages_week = sum(e.change for e in pages if e.timestamp[:10] >= week_start)
         pages_today = sum(e.change for e in pages if e.timestamp[:10] == d.isoformat())
         return {
@@ -520,12 +758,11 @@ class Store:
         }
 
     # ------------------------------------------------------------ items
-    @staticmethod
-    def _total(type_: str, total) -> int:
-        """Validated total for a type (projects are always 100)."""
-        if type_ not in TYPES:
+    def _total(self, type_: str, total) -> int:
+        """Validated total for a type (percent types, like Project, are always 100)."""
+        if not any(t.key == type_ for t in self.types):
             raise ValueError(f"Unknown type {type_}")
-        return 100 if type_ == "Project" else max(1, int(total))
+        return 100 if self.type_of(type_).percent else max(1, int(total))
 
     def add_item(self, type_: str, title: str, total: int = 100, current: int = 0,
                  status: str = "Active", notes: str = "", use_checklist: bool = False) -> Item:
@@ -594,7 +831,7 @@ class Store:
             self._touch(it)
             if log:
                 self.log.append(LogEntry(now(), it.id, it.title, it.type, old, value, value - old,
-                                         CHECKLIST_UNIT if it.use_checklist else it.unit))
+                                         CHECKLIST_UNIT if it.use_checklist else self.unit(it)))
         if it.status == "Planned" and value > 0:
             it.status = "Active"
             it.started = it.started or today()
@@ -715,6 +952,32 @@ class Store:
         if not t:
             return False
         self.tasks.remove(t)
+        it = self.get(t.item_id)
+        completed = self._sync_checklist(it) if it else False
+        self._commit()
+        return completed
+
+    def move_task(self, task_id: str, done: bool, index: int) -> bool:
+        """Drag-and-drop: put a step at `index` among its item's steps in the Plan (done=False) or
+        Completed (done=True) column. Moving to the other column ticks / unticks it.
+        The order is the order of self.tasks (saved as `position`). Returns True if that completed the item."""
+        t = next((t for t in self.tasks if t.id == task_id), None)
+        if not t:
+            return False
+        done = bool(done)
+        column = [x for x in self.tasks if x.item_id == t.item_id and x.done == done and x is not t]
+        index = max(0, min(int(index), len(column)))
+        if t.done != done:
+            t.done = done
+            t.done_on = today() if done else ""
+        self.tasks.remove(t)
+        if index < len(column):                       # before the step now at that place
+            self.tasks.insert(self.tasks.index(column[index]), t)
+        elif column:                                  # after the last step of that column
+            self.tasks.insert(self.tasks.index(column[-1]) + 1, t)
+        else:                                         # column empty: after the item's other steps
+            mine = [n for n, x in enumerate(self.tasks) if x.item_id == t.item_id]
+            self.tasks.insert(mine[-1] + 1 if mine else len(self.tasks), t)
         it = self.get(t.item_id)
         completed = self._sync_checklist(it) if it else False
         self._commit()

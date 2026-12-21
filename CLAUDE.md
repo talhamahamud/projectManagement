@@ -1,7 +1,8 @@
 # Personal Tracker
 
-A personal Windows desktop app to track **projects** (%), **books** (pages), **courses** (lessons),
-**surahs** (ayahs) and **screen** (TV series / anime, by episode).
+A personal Windows desktop app to track anything with a progress bar. **Track types are fully customisable**
+(name, colour, % or a count, unit, all wording, quick buttons). It starts with five: **Project** (%), **Book** (pages),
+**Course** (lessons), **Surah** (ayahs) and **Screen** (TV series / anime, by episode).
 Single user, the owner's own PC. Python 3.12 + PySide6 (Qt) UI, all data stored in a SQLite database
 (`data/tracker.db`), with an optional identical copy in a folder the owner picks (their Google Drive folder).
 Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
@@ -11,12 +12,18 @@ Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
 - Every item has a progress bar. Projects are out of 100%, books are pages, courses are lessons, surahs are ayahs,
   and screen is episodes (shown as "Episode 5 of 24"; **no seasons**: the owner asked to remove them). The owner updates progress daily.
 - Any item can be **pinned** so it stays at the top of its section.
+- The owner can **make their own track types** (Settings → Manage track types…, or "+ New type" in the add window)
+  and rename / reword / recolour / reorder / delete them. A type can only be deleted when no item uses it.
+- **Every type has its own colour**: no two types may share one. Taken colours can't be picked, and duplicates found
+  on load are fixed automatically (the first type keeps its colour).
 - When an item reaches its total it moves to **Completed** automatically.
 - Future books, courses and projects can be added to **Planned**.
 - Every item tracks progress **one way only**, chosen right after the title when adding (changeable in Edit):
   **Numbers** (type total / done, e.g. "Total pages" / "Pages already read") or **Checklist** (a mini window with
   **Plan** on the left and **Completed** on the right; progress = ticked steps). The two must never mix.
   The Update button and the progress bar open whichever one the item uses.
+- Checklist steps can be **reordered by dragging** (hold a step, move it up/down; the blue line shows where it lands).
+  Dragging a step to the other column ticks / unticks it. Both columns follow the saved order.
 - All data lives in a database. The **main copy** is `data/tracker.db`. A **backup copy** can be kept in any folder
   (Settings → Backup copy, e.g. the owner's `G:\My Drive\...`). The main copy always wins: if the two differ, the
   backup copy is overwritten so it's exactly the same. **Excel is no longer used** (the owner asked to remove it).
@@ -32,7 +39,7 @@ Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
 | `main.py` | The whole UI: theme, widgets, dialogs, main window, Windows integration, `main()` |
 | `storage.py` | Data model, SQLite persistence and the backup-copy mirror (`Store`). No Qt in here. |
 | `surahs.py` | The 114 surahs with ayah counts (6236 in total, checked by an assert); `find()` matches "67", "mulk", "Al-Mulk" |
-| `tests/test_storage.py` | 25 logic tests for `Store`: database, Excel import, backup copy (temporary files only) |
+| `tests/test_storage.py` | 33 logic tests for `Store`: database, Excel import, backup copy, track types (temporary files only) |
 | `tests/test_ui.py` | Drives the real UI off-screen (clicks, dialogs, menus, filters). Saves screenshots to a temp folder for visual review. |
 | `tests/test_scroll.py` | Checks the list keeps its scroll position after Update / New / Edit / pin / menu actions. Uses a **real** window placed off-screen (x=-5000) that closes itself; temp data only. |
 | `tests/test_autostart.py` | Tests the startup feature. **Writes the real HKCU Run key**, then restores the previous value. |
@@ -50,7 +57,11 @@ SQLite file, `journal_mode=DELETE` (one self-contained file, safe to copy). Tabl
 - **tasks**: `id, position, item_id, text, done, created, done_on` (the Plan/Completed checklist steps)
 - **log**: `seq, timestamp, item_id, title, type, from_value, to_value, change, unit`. One row per progress change; the daily history.
   Rows stay after an item is deleted (on purpose). Initial progress entered when adding an item is **not** logged.
-- **meta**: `schema_version` = 1.
+- **types**: `key, position, name, color, unit, percent, total_label, current_label, add_label, set_label, title_hint, quick_steps`.
+  Items store the type **key**, so renaming never touches items. The five built-in keys are `Project, Book, Course,
+  Surah, Screen` (`BUILTIN_TYPES`, seeded into new databases and into databases from before this table existed);
+  new types get `t_<id>`. Empty labels fall back to defaults from `unit` (`TrackType.text()`).
+- **meta**: `schema_version` = 2.
 - `position` / `seq` keep the in-memory order. Dates are ISO text (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`), booleans 0/1.
 - `save()` rewrites all tables in **one transaction** (all or nothing), then calls `sync_mirror()`. The data is small,
   so a full rewrite is fine. A failure (`sqlite3.Error`/`OSError`) keeps `dirty=True` and sets `save_error`; the UI
@@ -76,8 +87,17 @@ SQLite file, `journal_mode=DELETE` (one self-contained file, safe to copy). Tabl
     in `main.py`), and passed to `Store` in `main()`.
 
 Rules implemented in `Store`:
-- `Store._total()` validates per type: Project `total` is always 100, others at least 1. Screen works exactly like Book.
-- Project `total` is always 100. `current` is clamped to `0..total`. `percent` rounds **down**, so 99.6% shows 99%, never 100% before the item is done.
+- **Track types**: `types`, `type_of(key)`, `unit(item)`, `add_type(name, **fields)`, `update_type(key, name, **fields)`,
+  `delete_type(key)` (ValueError if any item uses it, or it's the last one), `move_type(key, ±1)`, `items_of_type(key)`.
+  Names must be unique (case-insensitive); counted types need a unit. **Colours must be unique**: `_clean_type`
+  rejects a colour another type uses (`norm_color` → `#RRGGBB` uppercase), `free_color()` / `Store.free_color()`
+  give the first unused palette colour (18 in `TYPE_COLORS`), then generated golden-angle colours, so there's never
+  a limit. `_unique_colors()` runs on every load: invalid or duplicate colours are replaced and saved. Switching a type to % rescales its items to
+  x/100. On load an unknown stored type (e.g. a hand-edited row) becomes a new type named after it, so nothing is lost.
+- Special behaviour still keyed to built-in keys: `Surah` (surah list in the title box), `Screen` ("Episode X of Y",
+  "+1 episode"), `Book` (the "Pages read this week" tile counts Book log rows that aren't checklist-driven).
+- `Store._total()` validates per type: percent types (like Project) are always 100, others at least 1.
+- Percent types' `total` is always 100. `current` is clamped to `0..total`. `percent` rounds **down**, so 99.6% shows 99%, never 100% before the item is done.
 - Reaching `total` sets status to Completed with today's date (`_apply_progress` returns `True`; the UI then shows a toast).
 - Adding progress to a Planned item makes it Active.
 - **Progress mode** is the `use_checklist` column: False = Numbers, True = Checklist. Any type can use either.
@@ -99,8 +119,9 @@ Rules implemented in `Store`:
 
 ## UI (`main.py`)
 - Palette constants at the top (`BG #1E1E1E`, `SIDEBAR #252526`, `ACCENT #0E639C`, type colors:
-  Project `#3794FF`, Book `#4EC9B0`, Course `#C586C0`, Surah `#DCDCAA`, Screen `#F48771`, done `#89D185`,
-  pin `#E2C08D`). `TYPE_ORDER` sets the type button order; `FILTERS` maps the filter buttons to types. One Qt stylesheet `STYLE`,
+  done `#89D185`, pin `#E2C08D`). Type colours come from each `TrackType` (choices: `storage.TYPE_COLORS`).
+  The filter row is built from the types that have items (`MainWindow._build_filters`); `set_filter()` takes "All"
+  or a type key/name. One Qt stylesheet `STYLE`,
   plus `apply_theme()` (Fusion style and a dark palette; the palette is needed for visible placeholder text). Font: Segoe UI.
 - `MainWindow`:
   - Sidebar: In progress / Planned / Completed with counts; at the bottom a **Settings** button with a gear icon
@@ -115,7 +136,8 @@ Rules implemented in `Store`:
   - "⋯" menu: checklist, edit, pin/unpin, complete, move to planned, reopen, delete with confirmation.
   - Clickable `ProgressBar`, a meta line, and optional notes.
 - Dialogs:
-  - `ItemDialog`: add or edit. Type picker, title, then "Track progress by" Numbers / Checklist (`mode_group`):
+  - `ItemDialog`: add or edit. Type picker (`type_picker()`: one button per type, 5 per row, plus "+ New type" which
+    opens `TypeDialog` and selects the new type; buttons carry the type key, read with `checked_key()`), title, then "Track progress by" Numbers / Checklist (`mode_group`):
     Checklist hides the total/current fields. Projects hide `total`. New items get "Start now" or "Plan for later".
     Adding a Checklist item opens its checklist straight away so the steps can be entered.
     - Surah: the title field gets a `QCompleter` over `surahs.CHOICES` (contains-match). Picking from it or tabbing out
@@ -123,18 +145,35 @@ Rules implemented in `Store`:
     - Screen: same fields as Book, labelled "Total episodes" and "Watched up to (episode)".
   - `UpdateDialog` (Numbers items only): "+ today" and "set to" spin boxes, kept in sync, plus quick +N buttons and
     "Finished". Screen gets "+1 episode / +2 / +5". Labels and steps come from `ADD_LABEL`/`SET_LABEL`/`QUICK_STEPS`.
-  - `SettingsDialog` (gear button): "Open when Windows starts" checkbox; Backup copy: path, Choose/Change folder…,
+  - `TypeDialog`: name, colour swatches, "A count" / "Percent (0–100%)", unit, optional wording for each label (the
+    default is shown as placeholder text), quick buttons. `TypesDialog`: list with ↑ ↓ Edit Delete and "+ New type".
+  - `SettingsDialog` (gear button): "Open when Windows starts" checkbox; "Manage track types…"; Backup copy: path, Choose/Change folder…,
     Open folder, Copy now, Stop using; data folder path + Open data folder. If the chosen folder already has a different
     `tracker.db`, it asks: "Replace it with this PC's data" (default) / "Use that copy here instead" (confirms, then
     `restore_from`) / Cancel. It refuses the main data folder itself.
   - `ChecklistDialog` (Checklist items): the Plan/Completed mini window. Enter adds a step, the circle toggles it,
-    × deletes it, double-click renames it. It emits `completed(title)`. There's no mode checkbox in it any more.
+    × deletes it, double-click renames it. Each step is a `TaskRow` (grip "⠿", open-hand cursor): holding and moving it
+    starts a `QDrag` with mime `TASK_MIME` (the task id). Each column's inner widget is a `DropList` that shows a
+    blue `marker` line during `dragMoveEvent` and, on drop, calls `drop_task(id, done, index)` →
+    `Store.move_task(task_id, done, index)` (index among that column's *other* steps; moving across columns ticks /
+    unticks). The columns are rebuilt in `finish_drag()`, called by the source row **after** `drag.exec()` returns,
+    never during the drop (the dragged row would be deleted while Qt still uses it). Both columns use the saved order
+    (Completed used to be sorted newest-first). It emits `completed(title)`. There's no mode checkbox in it any more.
   - `MainWindow.update_progress()` routes by mode: checklist → `open_checklist()`, numbers → `UpdateDialog`.
     The card's progress bar does the same (not clickable for a Completed Numbers item). The "⋯" menu shows
     "Open checklist" or "Update progress…" accordingly.
 - `button(text, name, slot)` connects `clicked`, which passes a `checked` bool to the slot. Never wire it straight to a
   method with an optional first argument (e.g. `choose_folder(folder=None)` got `False` and did nothing): use
   `lambda: self.method()`. Tests should click the real button, not just call the method.
+- Qt reads `#RRGGBBAA` as `#AARRGGBB`, so never append alpha to a hex colour in a stylesheet: use `rgba(color, a)`.
+  (This made type-tag borders the wrong colour until 2026-12-21.)
+- `TypeDialog` colour swatches: 9 per row; colours used by other types are disabled, crossed out, with the tooltip
+  "Used by <type>".
+- A real `QDrag.exec()` on Windows waits for the physical mouse button, so it hangs in scripted tests. `test_ui.py`
+  swaps `PySide6.QtGui.QDrag` for a fake that drops on the target, and calls the real drag/drop handlers.
+- `fit_height(dialog)`: Qt sizes dialogs without word-wrap heights, which clipped the Settings text; Settings calls it on show.
+- `x.exec() or other()` skips `other()` when the dialog is accepted (exec returns 1). That bug left cards showing an old
+  type name; call things on separate lines.
 - When removing widgets from a layout, call `w.setParent(None)` **before** `deleteLater()`. Otherwise the old rows
   stay visible and overlap the new ones (this bug was found and fixed).
 - When inserting widgets into a visible layout, call `.show()` on them right away. New children stay hidden until a later
@@ -214,3 +253,14 @@ Google Drive for desktop is installed: drive `G:`, folder `G:\My Drive`. There's
 - 2026-12-20: fixed Settings → "Choose folder…" doing nothing (clicked() passed False as the folder); the test now
   clicks the real button. Fixed `restore_from` overwriting its own source when restoring a `tracker_before_restore_*`
   file within the same second (the source is copied first, and safety backups get unique names). Rebuilt the exe.
+- 2026-12-21: made track types fully customisable (table `types`, `TrackType`, `TypeDialog`, `TypesDialog`,
+  "+ New type" in the add window, dynamic filters). The owner's five types became editable types with the same keys;
+  their data was unchanged (14 items, 29 steps, 52 history entries). Database backup before the change:
+  `C:\Users\User\Documents\Tracker_data_backup_before_database_2026-12-20\tracker_before_custom_types_2026-12-21.db`.
+  The owner has set the backup copy to `G:\My Drive\Tracker Data`. Rebuilt the exe.
+- 2026-12-21: every track type must have its own colour (enforced on add/edit, fixed on load); the palette grew to 18
+  with generated colours beyond it. Fixed type-tag borders and faded swatches using `#RRGGBBAA` (Qt reads it as
+  ARGB). The owner's 6 types already had distinct colours, so nothing changed in their data. Rebuilt the exe.
+- 2026-12-21: checklist steps can be reordered by drag and drop (within a column and across, which ticks/unticks);
+  `Store.move_task`, `TaskRow`, `DropList`. The order is saved. Rebuilt the exe. The owner's data was unchanged
+  (15 items, 38 steps, 52 history entries); backup: `...\tracker_before_step_reorder_2026-12-21.db`.

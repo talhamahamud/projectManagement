@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QCompleter
                                QSpinBox, QVBoxLayout, QWidget)
 
 import surahs
-from storage import DB_NAME, Item, Store, Task, db_summary
+from storage import DB_NAME, TYPE_COLORS, Item, Store, Task, TrackType, db_summary, norm_color
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 DATA_FILE = os.path.join(APP_DIR, "data", DB_NAME)
@@ -39,9 +39,6 @@ FOCUS = "#007FD4"
 TRACK = "#333333"
 GREEN = "#89D185"
 RED = "#F14C4C"
-TYPE_COLOR = {"Project": "#3794FF", "Book": "#4EC9B0", "Course": "#C586C0",
-              "Surah": "#DCDCAA", "Screen": "#F48771"}
-TYPE_ORDER = ("Project", "Book", "Course", "Surah", "Screen")
 PIN_COLOR = "#E2C08D"
 
 STYLE = f"""
@@ -72,6 +69,9 @@ QPushButton#Ghost {{ background: transparent; border: none; color: {MUTED}; padd
 QPushButton#Ghost:hover {{ background: {HOVER}; color: {TEXT_BRIGHT}; }}
 QPushButton#Pin, QPushButton#PinOn {{ background: transparent; border: none; border-radius: 5px; padding: 0; }}
 QPushButton#Pin:hover, QPushButton#PinOn:hover {{ background: {HOVER}; }}
+QPushButton#NewType {{ background: transparent; border: 1px dashed {LINE}; color: {MUTED}; }}
+QPushButton#NewType:hover {{ color: {TEXT_BRIGHT}; border-color: {FOCUS}; }}
+QPushButton#Swatch {{ border-radius: 11px; padding: 0; }}
 QPushButton#Nav {{ background: transparent; border: none; border-radius: 5px; text-align: left;
                    padding: 7px 12px; color: #B5B5B5; }}
 QPushButton#Nav:hover {{ background: {HOVER}; }}
@@ -99,6 +99,8 @@ QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {FOCUS}; }}
 #Column {{ background: {BG}; border: 1px solid {CARD_BORDER}; border-radius: 8px; }}
 #TaskRow {{ background: transparent; border-radius: 5px; }}
 #TaskRow:hover {{ background: {HOVER}; }}
+#Grip {{ color: #6B6B6B; font-size: 11pt; padding: 1px 0 0 2px; }}
+#TaskRow:hover #Grip {{ color: {TEXT}; }}
 
 QScrollArea {{ background: transparent; border: none; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
@@ -149,15 +151,20 @@ def item_percent(it: Item, tasks=None) -> int:
     return int(item_fraction(it, tasks) * 100 + 1e-9)
 
 
-def progress_text(it: Item, tasks=None) -> str:
+def value_text(tt: TrackType, value: int, total: int) -> str:
+    """'40% complete', 'Episode 5 of 24' or '90 / 320 pages'."""
+    if tt.percent:
+        return f"{value}% complete"
+    if tt.key == "Screen":
+        return f"Episode {value} of {total}" if value else f"Not started  ·  {total} episodes"
+    return f"{value} / {total} {tt.unit_word}"
+
+
+def progress_text(it: Item, tt: TrackType, tasks=None) -> str:
     """Progress line for a card. Pass the item's tasks for checklist-mode items."""
     if it.use_checklist and tasks is not None:
         return steps_text(tasks)
-    if it.type == "Project":
-        return f"{it.current}% complete"
-    if it.type == "Screen":
-        return f"Episode {it.current} of {it.total}" if it.current else f"Not started  ·  {it.total} episodes"
-    return f"{it.current} / {it.total} {it.unit}"
+    return value_text(tt, it.current, it.total)
 
 
 def gear_icon(color: str) -> QIcon:
@@ -291,12 +298,18 @@ def button(text: str, name: str | None = None, slot=None, tip: str = "") -> QPus
     return b
 
 
+def rgba(color: str, alpha: float) -> str:
+    """'#3794FF', 0.33 -> 'rgba(55, 148, 255, 84)'. (Qt reads '#3794FF55' as #AARRGGBB: wrong colour.)"""
+    c = QColor(color)
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {round(alpha * 255)})"
+
+
 class TypeTag(QLabel):
-    def __init__(self, type_: str):
-        super().__init__(type_.upper())
-        c = TYPE_COLOR[type_]
+    def __init__(self, tt: TrackType):
+        super().__init__(tt.name.upper())
+        c = tt.color
         self.setStyleSheet(f"color: {c}; font-size: 7.5pt; font-weight: 700; letter-spacing: 1px;"
-                           f"border: 1px solid {c}55; border-radius: 3px; padding: 1px 6px;")
+                           f"border: 1px solid {rgba(c, 0.33)}; border-radius: 3px; padding: 1px 6px;")
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
 
@@ -316,6 +329,45 @@ def segmented(options, current, parent_layout) -> QButtonGroup:
     return group
 
 
+def type_picker(store: Store, current: str, on_pick, on_new=None) -> tuple[QWidget, QButtonGroup]:
+    """One button per track type (wrapping onto more rows when there are many), plus "+ New type"."""
+    box = QWidget()
+    rows = QVBoxLayout(box)
+    rows.setContentsMargins(0, 0, 0, 0)
+    rows.setSpacing(6)
+    group = QButtonGroup(box)
+    group.setExclusive(True)
+    per_row = 5
+    widgets = []
+    for t in store.types:
+        b = button(t.name, "Seg")
+        b.setProperty("key", t.key)
+        b.setCheckable(True)
+        b.setChecked(t.key == current)
+        group.addButton(b)
+        widgets.append(b)
+    if group.checkedButton() is None and group.buttons():
+        group.buttons()[0].setChecked(True)
+    if on_new:
+        nb = button("+ New type", "Ghost", lambda: on_new(), "Make your own kind of track")
+        nb.setObjectName("NewType")
+        widgets.append(nb)
+    for start in range(0, len(widgets), per_row):      # rows of buttons that fit their text
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for w in widgets[start:start + per_row]:
+            row.addWidget(w)
+        row.addStretch()
+        rows.addLayout(row)
+    group.buttonClicked.connect(lambda _: on_pick())
+    return box, group
+
+
+def checked_key(group: QButtonGroup) -> str:
+    b = group.checkedButton()
+    return b.property("key") if b else ""
+
+
 def checked_text(group: QButtonGroup) -> str:
     b = group.checkedButton()
     return b.text() if b else ""
@@ -328,18 +380,6 @@ def no_arrows(spin: QSpinBox) -> QSpinBox:
 
 
 # ---------------------------------------------------------------- dialogs
-UNIT_WORD = {"Book": "pages", "Course": "lessons", "Surah": "ayahs", "Screen": "episodes"}
-TITLE_HINT = {"Project": "e.g. Portfolio website", "Book": "e.g. Atomic Habits",
-              "Course": "e.g. Machine Learning Specialization",
-              "Surah": "Type a surah name or number, e.g. Al-Mulk or 67",
-              "Screen": "e.g. Breaking Bad, Attack on Titan"}
-TOTAL_LABEL = {"Book": "Total pages", "Course": "Total lessons / modules", "Surah": "Total ayahs",
-               "Screen": "Total episodes"}
-CURRENT_LABEL = {"Project": "Current progress (%)", "Book": "Pages already read",
-                 "Course": "Lessons already done", "Surah": "Ayahs already done",
-                 "Screen": "Watched up to (episode)"}
-
-
 class ItemDialog(QDialog):
     """Add a new item or edit an existing one."""
 
@@ -357,8 +397,12 @@ class ItemDialog(QDialog):
         lay.addSpacing(6)
 
         lay.addWidget(label("Type", "Small"))
-        self.type_group = segmented(TYPE_ORDER, item.type if item else "Book", lay)
-        self.type_group.buttonClicked.connect(lambda _: self._update_fields())
+        self.type_slot = QVBoxLayout()
+        self.type_slot.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(self.type_slot)
+        self.type_box = None
+        self._build_types(item.type if item else ("Book" if any(t.key == "Book" for t in store.types)
+                                                    else store.types[0].key))
 
         lay.addWidget(label("Title", "Small"))
         self.title = QLineEdit(item.title if item else "")
@@ -386,7 +430,7 @@ class ItemDialog(QDialog):
         self.total_lbl = label("", "Small")
         self.total = no_arrows(QSpinBox())
         self.total.setRange(1, 100000)
-        self.total.setValue(item.total if item and item.type != "Project" else 300)
+        self.total.setValue(item.total if item and not store.type_of(item.type).percent else 300)
         self.current_lbl = label("", "Small")
         self.current = no_arrows(QSpinBox())
         self.current.setRange(0, 100000)
@@ -423,28 +467,43 @@ class ItemDialog(QDialog):
         self.title.setFocus()
 
     def type_(self) -> str:
-        return checked_text(self.type_group)
+        return checked_key(self.type_group)
+
+    def _build_types(self, current: str):
+        if self.type_box is not None:
+            self.type_box.setParent(None)
+            self.type_box.deleteLater()
+        self.type_box, self.type_group = type_picker(self.store, current, self._update_fields, self._new_type)
+        self.type_slot.addWidget(self.type_box)
+        self.type_box.show()
+
+    def _new_type(self):
+        d = TypeDialog(self, self.store)
+        if d.exec() and d.result_type:
+            self._build_types(d.result_type.key)
+            self._update_fields()
 
     def checklist_mode(self) -> bool:
         return checked_text(self.mode_group) == "Checklist"
 
     def _update_fields(self):
         t = self.type_()
+        tt = self.store.type_of(t)
         chk = self.checklist_mode()
         self.basic.setVisible(not chk)
-        unit = "%" if t == "Project" else UNIT_WORD[t]
+        unit = tt.unit_word
         if chk:
             self.mode_hint.setText("Progress = steps ticked off ÷ all steps. "
                                    + ("You'll add the steps next." if not self.item else
                                       "Edit the steps from the Update button."))
         else:
             self.mode_hint.setText(f"You enter the {unit} yourself each time you update.")
-        self.total_lbl.setVisible(t != "Project")
-        self.total.setVisible(t != "Project")
-        self.total_lbl.setText(TOTAL_LABEL.get(t, ""))
-        self.current_lbl.setText(CURRENT_LABEL.get(t, ""))
-        self.current.setSuffix(" %" if t == "Project" else "")
-        self.title.setPlaceholderText(TITLE_HINT[t])
+        self.total_lbl.setVisible(not tt.percent)
+        self.total.setVisible(not tt.percent)
+        self.total_lbl.setText(tt.text("total"))
+        self.current_lbl.setText(tt.text("current"))
+        self.current.setSuffix(" %" if tt.percent else "")
+        self.title.setPlaceholderText(tt.text("hint"))
         self.title.setCompleter(self.surah_completer if t == "Surah" else None)
         self.error.setText("")
         self.adjustSize()
@@ -477,7 +536,7 @@ class ItemDialog(QDialog):
             self.title.setFocus()
             return
         chk = self.checklist_mode()
-        total = 100 if t == "Project" else self.total.value()
+        total = 100 if self.store.type_of(t).percent else self.total.value()
         current = self.current.value()
         if not chk and current > total:
             self.error.setText(f"Progress can't be more than the total ({total}).")
@@ -499,16 +558,6 @@ class ItemDialog(QDialog):
         self.accept()
 
 
-ADD_LABEL = {"Book": "Pages read today", "Course": "Lessons done today",
-             "Project": "Progress made today", "Surah": "Ayahs done today",
-             "Screen": "Episodes watched today"}
-SET_LABEL = {"Book": "Or set current page", "Course": "Or set lessons completed",
-             "Project": "Or set total progress", "Surah": "Or set ayahs completed",
-             "Screen": "Or set episode watched up to"}
-QUICK_STEPS = {"Book": (5, 10, 25), "Project": (5, 10, 25), "Course": (1, 2, 5),
-               "Surah": (1, 5, 10), "Screen": (1, 2, 5)}
-
-
 class UpdateDialog(QDialog):
     """Daily progress update: add what you did today, or set the exact value."""
 
@@ -522,15 +571,16 @@ class UpdateDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 22, 24, 20)
         lay.setSpacing(8)
+        self.tt = tt = store.type_of(item.type)
         head = QHBoxLayout()
-        head.addWidget(TypeTag(item.type))
+        head.addWidget(TypeTag(tt))
         head.addStretch()
         lay.addLayout(head)
         t = label(item.title, "PageTitle", wrap=True)
         lay.addWidget(t)
         lay.addSpacing(4)
 
-        self.bar = ProgressBar(TYPE_COLOR[item.type], item.fraction, clickable=False)
+        self.bar = ProgressBar(tt.color, item.fraction, clickable=False)
         lay.addWidget(self.bar)
         self.preview = label("", "Sub")
         lay.addWidget(self.preview)
@@ -542,7 +592,7 @@ class UpdateDialog(QDialog):
         self.set = no_arrows(QSpinBox())
         self.set.setRange(0, item.total)
         self.set.setValue(item.current)
-        if item.type == "Project":
+        if tt.percent:
             self.add.setSuffix(" %")
             self.set.setSuffix(" %")
         else:
@@ -550,16 +600,16 @@ class UpdateDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(4)
-        grid.addWidget(label(ADD_LABEL[item.type], "Small"), 0, 0)
-        grid.addWidget(label(SET_LABEL[item.type], "Small"), 0, 1)
+        grid.addWidget(label(tt.text("add"), "Small"), 0, 0)
+        grid.addWidget(label(tt.text("set"), "Small"), 0, 1)
         grid.addWidget(self.add, 1, 0)
         grid.addWidget(self.set, 1, 1)
         lay.addLayout(grid)
 
         quick = QHBoxLayout()
         quick.setSpacing(6)
-        for s in QUICK_STEPS[item.type]:
-            txt = f"+{s} episode" if item.type == "Screen" and s == 1 else f"+{s}"
+        for s in tt.steps():
+            txt = f"+{s} episode" if tt.key == "Screen" and s == 1 else f"+{s}"
             quick.addWidget(button(txt, "Seg", lambda _=False, s=s: self.add.setValue(self.add.value() + s)))
         quick.addWidget(button("Finished", "Seg", lambda: self.set.setValue(item.total)))
         quick.addStretch()
@@ -596,13 +646,9 @@ class UpdateDialog(QDialog):
         it = self.item
         frac = value / it.total if it.total else 0
         self.bar.set_value(frac)
-        if it.type == "Project":
-            txt = f"{value}% complete"
-        elif it.type == "Screen":
-            where = f"Episode {value} of {it.total}" if value else f"Not started  ·  {it.total} episodes"
-            txt = f"{where}  ·  {int(frac * 100)}%"
-        else:
-            txt = f"{value} / {it.total} {it.unit}  ·  {int(frac * 100)}%"
+        txt = value_text(self.tt, value, it.total)
+        if not self.tt.percent:
+            txt += f"  ·  {int(frac * 100)}%"
         if value >= it.total:
             txt += "  ·  will be marked complete"
         self.preview.setText(txt)
@@ -619,8 +665,130 @@ class TaskText(QLabel):
         self.double_clicked.emit()
 
 
+TASK_MIME = "application/x-personal-tracker-task"
+
+
+class TaskRow(QFrame):
+    """One checklist step. Hold it and drag it up/down (or to the other column) to change its place."""
+
+    def __init__(self, dialog: "ChecklistDialog", task: Task):
+        super().__init__()
+        self.dialog = dialog
+        self.task_id = task.id
+        self.done = task.done
+        self._press = None
+        self.setObjectName("TaskRow")
+        self.setAttribute(Qt.WA_Hover)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip("Hold and drag to change the order")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._press = e.position().toPoint()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if (self._press is None or not (e.buttons() & Qt.LeftButton)
+                or (e.position().toPoint() - self._press).manhattanLength() < QApplication.startDragDistance()):
+            return super().mouseMoveEvent(e)
+        self._press = None
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QDrag
+        mime = QMimeData()
+        mime.setData(TASK_MIME, self.task_id.encode())
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        pm = self.grab()
+        faded = QPixmap(pm.size())
+        faded.fill(Qt.transparent)
+        p = QPainter(faded)
+        p.setOpacity(0.85)
+        p.fillRect(faded.rect(), QColor(HOVER))
+        p.drawPixmap(0, 0, pm)
+        p.end()
+        drag.setPixmap(faded)
+        drag.setHotSpot(e.position().toPoint())
+        self.setCursor(Qt.ClosedHandCursor)
+        dialog = self.dialog
+        drag.exec(Qt.MoveAction)
+        dialog.finish_drag()          # rebuild only after the drag is over (this row may be replaced)
+
+
+class DropList(QWidget):
+    """A checklist column that accepts dropped steps and shows where they'll land."""
+
+    def __init__(self, dialog: "ChecklistDialog", done: bool):
+        super().__init__()
+        self.dialog = dialog
+        self.done = done
+        self.setAcceptDrops(True)
+        self.marker = QFrame(self)
+        self.marker.setFixedHeight(2)
+        self.marker.setStyleSheet(f"background: {FOCUS}; border-radius: 1px;")
+        self.marker.hide()
+
+    def rows(self) -> list[TaskRow]:
+        lay = self.layout()
+        out = []
+        for n in range(lay.count()):
+            w = lay.itemAt(n).widget()
+            if isinstance(w, TaskRow):
+                out.append(w)
+        return out
+
+    def index_at(self, y: int, moving_id: str) -> int:
+        """Drop position among this column's other steps for a drop at height y."""
+        others = [r for r in self.rows() if r.task_id != moving_id]
+        return sum(1 for r in others if r.geometry().center().y() < y)
+
+    def _marker_y(self, index: int, moving_id: str) -> int:
+        others = [r for r in self.rows() if r.task_id != moving_id]
+        if not others:
+            return 2
+        if index < len(others):
+            return others[index].geometry().top() - 1
+        return others[-1].geometry().bottom() + 1
+
+    @staticmethod
+    def _task_id(e) -> str:
+        md = e.mimeData()
+        return bytes(md.data(TASK_MIME)).decode() if md.hasFormat(TASK_MIME) else ""
+
+    def dragEnterEvent(self, e):
+        if self._task_id(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        tid = self._task_id(e)
+        if not tid:
+            return e.ignore()
+        y = e.position().toPoint().y()
+        idx = self.index_at(y, tid)
+        self.marker.setGeometry(4, max(0, self._marker_y(idx, tid)), max(10, self.width() - 12), 2)
+        self.marker.show()
+        self.marker.raise_()
+        e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.marker.hide()
+
+    def dropEvent(self, e):
+        self.marker.hide()
+        tid = self._task_id(e)
+        if not tid:
+            return e.ignore()
+        self.dialog.drop_task(tid, self.done, self.index_at(e.position().toPoint().y(), tid))
+        e.acceptProposedAction()
+
+
 class ChecklistDialog(QDialog):
-    """Mini window: Plan (left) and Completed (right) steps for an item."""
+    """Mini window: Plan (left) and Completed (right) steps for an item. Steps can be dragged to reorder."""
     completed = Signal(str)
 
     def __init__(self, parent, store: Store, item: Item):
@@ -635,20 +803,21 @@ class ChecklistDialog(QDialog):
         lay.setSpacing(10)
 
         head = QHBoxLayout()
-        head.addWidget(TypeTag(item.type))
+        head.addWidget(TypeTag(store.type_of(item.type)))
         head.addSpacing(6)
         self.title = label(item.title, "AppName")
         head.addWidget(self.title, 1)
         self.summary = label("", "Sub")
         head.addWidget(self.summary)
         lay.addLayout(head)
-        self.bar = ProgressBar(TYPE_COLOR[item.type], item.fraction, clickable=False, thickness=6)
+        self.bar = ProgressBar(store.type_of(item.type).color, item.fraction, clickable=False, thickness=6)
         lay.addWidget(self.bar)
 
         cols = QHBoxLayout()
         cols.setSpacing(12)
-        self.plan_box, self.plan_list, self.plan_head = self._column("PLAN")
-        self.done_box, self.done_list, self.done_head = self._column("COMPLETED")
+        self._drag_result = None      # set by a drop, applied in finish_drag()
+        self.plan_box, self.plan_list, self.plan_head = self._column("PLAN", False)
+        self.done_box, self.done_list, self.done_head = self._column("COMPLETED", True)
         self.add_input = QLineEdit()
         self.add_input.setPlaceholderText("Add a step and press Enter")
         self.add_input.returnPressed.connect(self._add)
@@ -660,7 +829,7 @@ class ChecklistDialog(QDialog):
         foot = QHBoxLayout()
         foot.addWidget(label("Progress comes from the steps you tick off", "Small"))
         foot.addStretch()
-        foot.addWidget(label("Double-click a step to rename", "Small"))
+        foot.addWidget(label("Drag ⠿ to reorder  ·  double-click to rename", "Small"))
         foot.addSpacing(10)
         close = button("Close", "Primary", self.accept)
         close.setAutoDefault(False)
@@ -669,7 +838,7 @@ class ChecklistDialog(QDialog):
         self.rebuild()
         self.add_input.setFocus()
 
-    def _column(self, title):
+    def _column(self, title, done: bool):
         box = QFrame()
         box.setObjectName("Column")
         v = QVBoxLayout(box)
@@ -680,7 +849,7 @@ class ChecklistDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inner = QWidget()
+        inner = DropList(self, done)
         lst = QVBoxLayout(inner)
         lst.setContentsMargins(0, 0, 4, 0)
         lst.setSpacing(2)
@@ -696,7 +865,7 @@ class ChecklistDialog(QDialog):
         it = self.item()
         tasks = self.store.tasks_for(self.item_id)
         plan = [t for t in tasks if not t.done]
-        done = sorted((t for t in tasks if t.done), key=lambda t: t.done_on, reverse=True)
+        done = [t for t in tasks if t.done]          # both columns follow the saved (draggable) order
         for lst, rows, is_done in ((self.plan_list, plan, False), (self.done_list, done, True)):
             while lst.count() > 1:
                 w = lst.takeAt(0).widget()
@@ -719,12 +888,13 @@ class ChecklistDialog(QDialog):
         self.summary.setText(f"{steps_text(tasks)}  ·  {item_percent(it, tasks)}%")
 
     def _row(self, t: Task) -> QWidget:
-        row = QFrame()
-        row.setObjectName("TaskRow")
-        row.setAttribute(Qt.WA_Hover)
+        row = TaskRow(self, t)
         h = QHBoxLayout(row)
-        h.setContentsMargins(6, 4, 4, 4)
-        h.setSpacing(8)
+        h.setContentsMargins(2, 4, 4, 4)
+        h.setSpacing(6)
+        grip = label("⠿", "Grip")
+        grip.setToolTip("Hold and drag to change the order")
+        h.addWidget(grip, 0, Qt.AlignTop)
         tick = button("✓" if t.done else "", "Ghost",
                       lambda: self._toggle(t.id, not t.done),
                       "Move back to plan" if t.done else "Mark as completed")
@@ -755,6 +925,18 @@ class ChecklistDialog(QDialog):
         if completed:
             self.completed.emit(self.item().title)
 
+    def drop_task(self, task_id: str, done: bool, index: int):
+        """A step was dropped at `index` in the Plan (done=False) or Completed (done=True) column."""
+        completed = self.store.move_task(task_id, done, index)
+        self._drag_result = completed
+
+    def finish_drag(self):
+        """Called when a drag ends: redraw the columns now that the dragged row isn't in use."""
+        if self._drag_result is None:
+            return
+        completed, self._drag_result = self._drag_result, None
+        self._after(completed)
+
     def _add(self):
         text = self.add_input.text().strip()
         if not text:
@@ -775,6 +957,239 @@ class ChecklistDialog(QDialog):
         if ok and text.strip():
             self.store.rename_task(task_id, text)
             self.rebuild()
+
+
+def fit_height(dlg: QDialog):
+    """Grow a dialog so word-wrapped labels aren't clipped (Qt sizes dialogs without heightForWidth)."""
+    lay = dlg.layout()
+    lay.activate()
+    need = lay.heightForWidth(dlg.width()) if lay.hasHeightForWidth() else lay.sizeHint().height()
+    if need > dlg.height():
+        dlg.resize(dlg.width(), need)
+    dlg.setMinimumHeight(need)
+
+
+class TypeDialog(QDialog):
+    """Create or edit a track type: name, colour, % or counted, and all the wording."""
+
+    FIELDS = (("total_label", "total", "Total field"), ("current_label", "current", "Done-so-far field"),
+              ("add_label", "add", "“Today” field in Update"), ("set_label", "set", "“Set to” field in Update"),
+              ("title_hint", "hint", "Example title"))
+
+    def __init__(self, parent, store: Store, tt: TrackType | None = None):
+        super().__init__(parent)
+        self.store = store
+        self.tt = tt
+        self.result_type: TrackType | None = None
+        self.setWindowTitle("Edit type" if tt else "New type")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(8)
+        lay.addWidget(label(f"Edit “{tt.name}”" if tt else "New track type", "PageTitle"))
+        lay.addSpacing(4)
+
+        lay.addWidget(label("Name", "Small"))
+        self.name = QLineEdit(tt.name if tt else "")
+        self.name.setPlaceholderText("e.g. Podcast, Workout, Language, Article")
+        lay.addWidget(self.name)
+
+        lay.addWidget(label("Colour (each type has its own; taken colours are crossed out)", "Small"))
+        self.color_group = QButtonGroup(self)
+        own = norm_color(tt.color) if tt else ""
+        start = own or store.free_color()
+        colors = list(TYPE_COLORS)
+        if own and own not in colors:
+            colors.append(own)                     # a generated colour this type already has
+        if start not in colors:
+            colors.append(start)                   # palette full: offer a newly generated free colour
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        for n, c in enumerate(colors):
+            owner = store.color_owner(c, tt.key if tt else "")
+            b = button("✕" if owner else "", "Swatch", tip=f"Used by {owner.name}" if owner else c)
+            b.setProperty("key", c)
+            b.setCheckable(True)
+            b.setFixedSize(22, 22)
+            b.setEnabled(owner is None)
+            b.setStyleSheet(f"QPushButton {{ background: {c}; border: 2px solid {BG}; border-radius: 11px;"
+                            f" color: {BG}; font-size: 9pt; font-weight: 700; padding: 0; }}"
+                            f"QPushButton:checked {{ border: 2px solid white; }}"
+                            f"QPushButton:disabled {{ background: {rgba(c, 0.30)}; color: {TEXT}; }}")
+            b.setChecked(c == start)
+            self.color_group.addButton(b)
+            grid.addWidget(b, n // 9, n % 9)
+        grid.setColumnStretch(9, 1)
+        lay.addLayout(grid)
+
+        lay.addWidget(label("Measure progress as", "Small"))
+        self.measure = segmented(("A count", "Percent (0–100%)"),
+                                 "Percent (0–100%)" if tt and tt.percent else "A count", lay)
+        self.measure.buttonClicked.connect(lambda _: self._changed())
+        self.unit_lbl = label("What do you count? (plural)", "Small")
+        lay.addWidget(self.unit_lbl)
+        self.unit = QLineEdit(tt.unit if tt and not tt.percent else "")
+        self.unit.setPlaceholderText("e.g. pages, episodes, km, chapters")
+        self.unit.textChanged.connect(lambda _: self._changed())
+        lay.addWidget(self.unit)
+
+        lay.addSpacing(6)
+        lay.addWidget(label("Wording (optional: leave empty to use the suggestion shown)", "Small"))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        self.edits = {}
+        for n, (attr, _which, cap) in enumerate(self.FIELDS):
+            e = QLineEdit(getattr(tt, attr) if tt else "")
+            self.edits[attr] = e
+            grid.addWidget(label(cap, "Small"), n, 0)
+            grid.addWidget(e, n, 1)
+        grid.addWidget(label("Quick buttons in Update", "Small"), len(self.FIELDS), 0)
+        self.steps = QLineEdit(tt.quick_steps if tt else "1, 5, 10")
+        self.steps.setPlaceholderText("e.g. 1, 5, 10")
+        grid.addWidget(self.steps, len(self.FIELDS), 1)
+        grid.setColumnStretch(1, 1)
+        lay.addLayout(grid)
+
+        self.error = label("", None, wrap=True)
+        self.error.setStyleSheet(f"color: {RED};")
+        lay.addWidget(self.error)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("Cancel", None, self.reject))
+        ok = button("Save" if tt else "Create", "Primary", self._accept)
+        ok.setDefault(True)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        self.name.textChanged.connect(lambda _: self._changed())
+        self._changed()
+        self.name.setFocus()
+
+    def _fields(self) -> dict:
+        f = {"color": checked_key(self.color_group) or self.store.free_color(self.tt.key if self.tt else ""),
+             "percent": checked_text(self.measure).startswith("Percent"),
+             "unit": self.unit.text().strip(), "quick_steps": self.steps.text().strip() or "1, 5, 10"}
+        f.update({attr: e.text().strip() for attr, e in self.edits.items()})
+        return f
+
+    def _changed(self):
+        """Show the default wording as placeholders, so empty fields read sensibly."""
+        f = self._fields()
+        pct = f["percent"]
+        self.unit_lbl.setVisible(not pct)
+        self.unit.setVisible(not pct)
+        preview = TrackType("x", self.name.text().strip() or "item", unit=f["unit"] or "steps", percent=pct)
+        for attr, which, _cap in self.FIELDS:
+            self.edits[attr].setPlaceholderText(preview.text(which) or "(not shown for percent types)")
+            self.edits[attr].setEnabled(not (pct and which == "total"))
+        self.error.setText("")
+
+    def _accept(self):
+        f = self._fields()
+        if f["percent"]:
+            f["unit"] = "%"
+            f["total_label"] = ""
+        try:
+            if self.tt:
+                self.result_type = self.store.update_type(self.tt.key, self.name.text(), **f)
+            else:
+                self.result_type = self.store.add_type(self.name.text(), **f)
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            return
+        self.accept()
+
+
+class TypesDialog(QDialog):
+    """List of track types: add, edit, reorder, delete (only when no item uses it)."""
+
+    def __init__(self, parent, store: Store):
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Track types")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 20)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(label("Track types", "PageTitle"), 1)
+        nb = button("+  New type", "Primary", lambda: self._edit(None))
+        nb.setAutoDefault(False)
+        head.addWidget(nb)
+        lay.addLayout(head)
+        lay.addWidget(label("Renaming a type or changing its wording never changes your items.", "Sub", wrap=True))
+        lay.addSpacing(4)
+        self.rows = QVBoxLayout()
+        self.rows.setSpacing(4)
+        lay.addLayout(self.rows)
+        self.error = label("", None, wrap=True)
+        self.error.setStyleSheet(f"color: {RED};")
+        lay.addWidget(self.error)
+        row = QHBoxLayout()
+        row.addStretch()
+        close = button("Close", "Primary", self.accept)
+        close.setDefault(True)
+        row.addWidget(close)
+        lay.addLayout(row)
+        self.rebuild()
+
+    def rebuild(self):
+        while self.rows.count():
+            w = self.rows.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        for n, t in enumerate(self.store.types):
+            r = QFrame()
+            r.setObjectName("TaskRow")
+            h = QHBoxLayout(r)
+            h.setContentsMargins(8, 6, 6, 6)
+            h.setSpacing(8)
+            h.addWidget(TypeTag(t))
+            used = self.store.items_of_type(t.key)
+            what = "in %" if t.percent else f"counts {t.unit_word}"
+            h.addWidget(label(f"{what}  ·  {plural(used, 'item')}", "Small"), 1)
+            for txt, tip, fn, on in (("↑", "Move up", lambda _=False, k=t.key: self._move(k, -1), n > 0),
+                                     ("↓", "Move down", lambda _=False, k=t.key: self._move(k, 1),
+                                      n < len(self.store.types) - 1)):
+                b = button(txt, "Ghost", fn, tip)
+                b.setFixedWidth(28)
+                b.setEnabled(on)
+                h.addWidget(b)
+            e = button("Edit", None, lambda _=False, tt=t: self._edit(tt))
+            d = button("Delete", "Ghost", lambda _=False, tt=t: self._delete(tt),
+                       "Only types that no item uses can be deleted")
+            for b in (e, d):
+                b.setAutoDefault(False)
+                h.addWidget(b)
+            self.rows.addWidget(r)
+            r.show()
+        self.adjustSize()
+
+    def _edit(self, tt):
+        if TypeDialog(self, self.store, tt).exec():
+            self.error.setText("")
+            self.rebuild()
+
+    def _move(self, key, step):
+        self.store.move_type(key, step)
+        self.rebuild()
+
+    def _delete(self, tt):
+        try:
+            if self.store.items_of_type(tt.key):
+                self.store.delete_type(tt.key)        # raises with the reason
+            r = QMessageBox.question(self, "Delete type", f"Delete the type “{tt.name}”?",
+                                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+            if r != QMessageBox.Yes:
+                return
+            self.store.delete_type(tt.key)
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            return
+        self.error.setText("")
+        self.rebuild()
 
 
 class SettingsDialog(QDialog):
@@ -822,6 +1237,17 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
         lay.addSpacing(14)
 
+        lay.addWidget(label("Track types", "Section"))
+        lay.addWidget(label("Make your own kinds of tracks with their own name, colour and wording, "
+                            "or change the ones you have.", "Sub", wrap=True))
+        row = QHBoxLayout()
+        tb = button("Manage track types…", None, self._manage_types)
+        tb.setAutoDefault(False)
+        row.addWidget(tb)
+        row.addStretch()
+        lay.addLayout(row)
+        lay.addSpacing(14)
+
         lay.addWidget(label("Data on this PC (main copy)", "Section"))
         p = label(self.store.path, "Path", wrap=True)
         p.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -844,6 +1270,10 @@ class SettingsDialog(QDialog):
         lay.addLayout(row)
         self._refresh()
 
+    def _manage_types(self):
+        TypesDialog(self, self.store).exec()
+        self.win.refresh()        # names / colours / filters may have changed
+
     def _refresh(self):
         st = self.store
         on = bool(st.mirror_dir)
@@ -861,6 +1291,12 @@ class SettingsDialog(QDialog):
         for b in (self.open_btn, self.sync_btn, self.remove_btn):
             b.setVisible(on)
         self.win._update_status()
+        if self.isVisible():
+            fit_height(self)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        fit_height(self)
 
     def _toggle_autostart(self, on: bool):
         if set_autostart(on):
@@ -970,7 +1406,8 @@ class ItemCard(QFrame):
 
         top = QHBoxLayout()
         top.setSpacing(10)
-        top.addWidget(TypeTag(it.type), 0, Qt.AlignVCenter)
+        tt = win.store.type_of(it.type)
+        top.addWidget(TypeTag(tt), 0, Qt.AlignVCenter)
         title = label(it.title)
         title.setStyleSheet(f"font-size: 11.5pt; font-weight: 600; color: {TEXT_BRIGHT};")
         title.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -1001,7 +1438,7 @@ class ItemCard(QFrame):
 
         bar_row = QHBoxLayout()
         bar_row.setSpacing(12)
-        color = GREEN if it.status == "Completed" else TYPE_COLOR[it.type]
+        color = GREEN if it.status == "Completed" else tt.color
         # the bar opens the same view as Update (checklist or numbers); finished numbers items aren't editable here
         tasks = win.store.tasks_for(it.id)
         clickable = it.use_checklist or it.status != "Completed"
@@ -1017,7 +1454,7 @@ class ItemCard(QFrame):
         bar_row.addWidget(pct)
         v.addLayout(bar_row)
 
-        meta = [progress_text(it, tasks)]
+        meta = [progress_text(it, tt, tasks)]
         if it.status == "Active" and it.started:
             meta.append(f"started {nice_date(it.started)}")
         elif it.status == "Planned":
@@ -1054,8 +1491,6 @@ class ItemCard(QFrame):
 
 
 # ---------------------------------------------------------------- main window
-FILTERS = {"All": None, "Projects": "Project", "Books": "Book", "Courses": "Course",
-           "Surahs": "Surah", "Screen": "Screen"}
 PAGES = (("Active", "In progress"), ("Planned", "Planned"), ("Completed", "Completed"))
 SUBTITLES = {
     "Active": "Update daily. Click a progress bar to update it.",
@@ -1155,13 +1590,14 @@ class MainWindow(QMainWindow):
 
         frow = QHBoxLayout()
         frow.setSpacing(6)
+        # "All" + one button per track type that has items (rebuilt in refresh when types change)
+        self.filter_box = QWidget()
+        self.filter_row = QHBoxLayout(self.filter_box)
+        self.filter_row.setContentsMargins(0, 0, 0, 0)
+        self.filter_row.setSpacing(6)
         self.filter_group = QButtonGroup(self)
-        for f in FILTERS:
-            b = button(f, "Seg", lambda _=False, f=f: self.set_filter(f))
-            b.setCheckable(True)
-            b.setChecked(f == "All")
-            self.filter_group.addButton(b)
-            frow.addWidget(b)
+        self._filter_sig = None
+        frow.addWidget(self.filter_box)
         frow.addStretch()
         self.count_lbl = label("", "Small")
         frow.addWidget(self.count_lbl)
@@ -1210,6 +1646,11 @@ class MainWindow(QMainWindow):
         self.scroll.verticalScrollBar().setValue(0)
 
     def set_filter(self, f: str):
+        """f: "All", or a track type's key or name."""
+        if f != "All":
+            low = f.lower()
+            t = next((t for t in self.store.types if low in (t.key.lower(), t.name.lower())), None)
+            f = t.key if t else "All"
         self.filter = f
         self.refresh()
         self.scroll.verticalScrollBar().setValue(0)
@@ -1231,7 +1672,10 @@ class MainWindow(QMainWindow):
         self.tiles["completed_year"][0].setText(str(stats["completed_year"]))
         self.tiles["completed_year"][1].setText(f"Completed in {stats['year']}")
 
-        type_ = FILTERS.get(self.filter)
+        if self.filter != "All" and not any(t.key == self.filter for t in st.types):
+            self.filter = "All"                     # its type was deleted
+        self._build_filters()
+        type_ = None if self.filter == "All" else self.filter
         items = st.items_by(self.page, type_)
         # Keep the list where it was. If a card's button has keyboard focus (e.g. the Update button that
         # opened a dialog), deleting it makes Qt hand focus to another card and scroll to it: move focus
@@ -1269,6 +1713,26 @@ class MainWindow(QMainWindow):
         inner.setMinimumHeight(need)   # the scroll area always honours an explicit minimum
         inner.resize(vw, max(self.scroll.viewport().height(), need))
         sb.setValue(min(keep, sb.maximum()))
+
+    def _build_filters(self):
+        used = {i.type for i in self.store.items}
+        shown = [t for t in self.store.types if t.key in used or t.key == self.filter]
+        sig = tuple((t.key, t.name) for t in shown) + (self.filter,)
+        if sig == self._filter_sig:
+            return
+        self._filter_sig = sig
+        for b in self.filter_group.buttons():
+            self.filter_group.removeButton(b)
+            b.setParent(None)
+            b.deleteLater()
+        for key, name in [("All", "All")] + [(t.key, t.name) for t in shown]:
+            b = button(name, "Seg", lambda _=False, k=key: self.set_filter(k))
+            b.setProperty("key", key)
+            b.setCheckable(True)
+            b.setChecked(key == self.filter)
+            self.filter_group.addButton(b)
+            self.filter_row.addWidget(b)
+            b.show()
 
     def _update_status(self):
         st = self.store

@@ -109,7 +109,7 @@ def to_checklist(d):
     shot(d, "04a_edit_checklist_mode"); d._accept()
 when_modal(to_checklist); win.edit_item(proj.id)
 assert proj.use_checklist and proj.current == 0          # no steps yet -> 0, not the old 35
-assert M.progress_text(proj, store.tasks_for(proj.id)) == "No steps yet"
+assert M.progress_text(proj, store.type_of(proj.type), store.tasks_for(proj.id)) == "No steps yet"
 
 # --- checklist via clicking the progress bar (real flow)
 card = card_of(proj.id)
@@ -214,9 +214,9 @@ for c in cards():
 # filters & pages
 win.toast.hide()
 win.show_page("Active"); shot(win, "05_in_progress")
-for f in ("Books", "Projects", "Courses", "All"):
+for f in ("Book", "project", "Course", "All"):           # by name or key, any case
     win.set_filter(f)
-    assert all(c.it.type == {"Books": "Book", "Projects": "Project", "Courses": "Course"}.get(f, c.it.type) for c in cards())
+    assert all(c.it.type == {"Book": "Book", "project": "Project", "Course": "Course"}.get(f, c.it.type) for c in cards())
 win.show_page("Planned"); shot(win, "06_planned")
 win.show_page("Completed"); shot(win, "07_completed")
 win.show_page("Active")
@@ -321,7 +321,7 @@ app.processEvents()
 assert d.title.text() == "Ya-Sin" and d.total.value() == 83
 d.current.setValue(20); shot(d, "08_add_surah"); d._accept()
 surah = next(i for i in store.items if i.type == "Surah")
-assert (surah.title, surah.total, surah.current, surah.unit) == ("Ya-Sin", 83, 20, "ayahs")
+assert (surah.title, surah.total, surah.current, store.unit(surah)) == ("Ya-Sin", 83, 20, "ayahs")
 pick(d.type_group, "Book"); assert d.title.completer() is None   # no surah list for other types
 u = M.UpdateDialog(win, store, surah)
 assert u.add.maximum() == 63
@@ -341,7 +341,7 @@ d.current.setValue(30)
 shot(d, "09_add_screen"); d._accept()
 show = next(i for i in store.items if i.type == "Screen")
 assert show.total == 89 and show.current == 30
-assert M.progress_text(show) == "Episode 30 of 89"
+assert M.progress_text(show, store.type_of(show.type)) == "Episode 30 of 89"
 
 def do_screen_update(d):
     assert d.add.suffix() == "" and d.set.suffix() == " / 89"
@@ -380,15 +380,146 @@ store.set_progress(cards()[2].it.id, cards()[2].it.current)  # no-op update keep
 win.refresh(); assert {cards()[0].it.id, cards()[1].it.id} == {last.id, second.id}
 cards()[0].pin_btn.click(); app.processEvents()
 assert sum(c.it.pinned for c in cards()) == 1
-for f, t in (("Surahs", "Surah"), ("Screen", "Screen")):
+for f, t in (("Surah", "Surah"), ("Screen", "Screen")):
     win.set_filter(f); assert cards() and all(c.it.type == t for c in cards())
 win.set_filter("All"); win.toast.hide(); shot(win, "11_pinned_and_new_types")
 store.complete_item(second.id); assert not second.pinned
+
+# ================= Checklist: drag steps to reorder =================
+from PySide6.QtCore import QMimeData, QPointF, QPoint
+from PySide6.QtGui import QDropEvent, QDragMoveEvent, QMouseEvent
+import PySide6.QtGui as QtGui
+dragp = store.add_item("Project", "Drag test", use_checklist=True)
+for x in ("First", "Second", "Third", "Fourth"):
+    store.add_task(dragp.id, x)
+cd = M.ChecklistDialog(win, store, dragp); cd.show(); app.processEvents()
+plan_w = cd.plan_list.parentWidget(); done_w = cd.done_list.parentWidget()
+texts = lambda w: [r.findChild(M.TaskText).text() for r in w.rows()]
+assert texts(plan_w) == ["First", "Second", "Third", "Fourth"]
+assert all(r.findChild(M.QLabel, "Grip") for r in plan_w.rows())             # every row has a grip
+
+def drop_on(widget, task_id, y, move_first=True):
+    md = QMimeData(); md.setData(M.TASK_MIME, task_id.encode())
+    if move_first:
+        mv = QDragMoveEvent(QPoint(20, y), Qt.MoveAction, md, Qt.LeftButton, Qt.NoModifier)
+        widget.dragMoveEvent(mv); assert mv.isAccepted() and widget.marker.isVisible()
+    ev = QDropEvent(QPointF(20, y), Qt.MoveAction, md, Qt.LeftButton, Qt.NoModifier)
+    widget.dropEvent(ev); assert not widget.marker.isVisible()
+
+# hold the last step with the mouse and move it: a real drag starts; drop it between First and Second
+class FakeDrag:
+    def __init__(self, src): self.src = src
+    def setMimeData(self, md): self.md = md
+    def setPixmap(self, pm): self.pm = pm
+    def setHotSpot(self, p): pass
+    def exec(self, *a):
+        tid = bytes(self.md.data(M.TASK_MIME)).decode()
+        first = plan_w.rows()[0].geometry()
+        drop_on(plan_w, tid, first.bottom() + 2)
+        return Qt.MoveAction
+real_drag = QtGui.QDrag
+QtGui.QDrag = FakeDrag
+last = plan_w.rows()[-1]
+press = QMouseEvent(QMouseEvent.MouseButtonPress, QPointF(40, 8), QPointF(40, 8), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+last.mousePressEvent(press)
+move = QMouseEvent(QMouseEvent.MouseMove, QPointF(40, 40), QPointF(40, 40), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+last.mouseMoveEvent(move)
+QtGui.QDrag = real_drag
+app.processEvents()
+assert texts(plan_w) == ["First", "Fourth", "Second", "Third"], texts(plan_w)
+assert [t.text for t in store.tasks_for(dragp.id)] == ["First", "Fourth", "Second", "Third"]
+
+step = lambda name: next(t.id for t in store.tasks_for(dragp.id) if t.text == name)
+# drop at the very top / bottom
+drop_on(plan_w, step("Third"), 1); cd.finish_drag()
+assert texts(plan_w) == ["Third", "First", "Fourth", "Second"]
+drop_on(plan_w, step("Third"), plan_w.height() - 2); cd.finish_drag()
+assert texts(plan_w) == ["First", "Fourth", "Second", "Third"]
+# drag into Completed ticks it, and back unticks it
+drop_on(done_w, step("Fourth"), 5); cd.finish_drag()
+assert texts(done_w) == ["Fourth"] and dragp.current == 25 and "1 / 4 steps" in cd.summary.text()
+shot(cd, "17_checklist_drag")
+drop_on(done_w, step("First"), 1); cd.finish_drag()                          # above Fourth
+assert texts(done_w) == ["First", "Fourth"]
+drop_on(plan_w, step("Fourth"), 1); cd.finish_drag()
+assert texts(done_w) == ["First"] and texts(plan_w) == ["Fourth", "Second", "Third"]
+# a drag that's dropped nowhere changes nothing
+before = [t.text for t in store.tasks_for(dragp.id)]
+cd.finish_drag(); assert [t.text for t in store.tasks_for(dragp.id)] == before
+# things that aren't steps can't be dropped
+md = QMimeData(); md.setText("hello")
+ev = QDropEvent(QPointF(20, 5), Qt.MoveAction, md, Qt.LeftButton, Qt.NoModifier)
+plan_w.dropEvent(ev); assert not ev.isAccepted()
+cd.close()
+assert [t.text for t in Store(store.path).tasks_for(dragp.id)] == [t.text for t in store.tasks_for(dragp.id)]
+store.delete_item(dragp.id); win.refresh()
+
+# ================= Custom track types =================
+def make_type(td):
+    assert isinstance(td, M.TypeDialog)
+    taken = {b.property("key"): b for b in td.color_group.buttons()}
+    assert not taken["#4EC9B0"].isEnabled() and taken["#4EC9B0"].toolTip() == "Used by Book"
+    assert td.color_group.checkedButton().isEnabled()                          # starts on a free colour
+    td.name.setText("Podcast"); td.unit.setText("episodes")
+    assert td.edits["add_label"].placeholderText() == "Episodes done today"     # default shown as a hint
+    td.edits["add_label"].setText("Listened today"); td.steps.setText("1, 3")
+    [b for b in td.color_group.buttons() if b.property("key") == "#9CDCFE"][0].click()
+    shot(td, "13_new_type"); td._accept()
+def add_podcast(d):
+    assert isinstance(d, M.ItemDialog)
+    when_modal(make_type)
+    [b for b in d.type_box.findChildren(M.QPushButton) if b.text() == "+ New type"][0].click()
+    app.processEvents()
+    assert d.store.type_of(d.type_()).name == "Podcast"                       # new type picked right away
+    assert d.total_lbl.text() == "Total episodes" and d.current_lbl.text() == "Episodes already done"
+    d.title.setText("Huberman Lab"); d.total.setValue(40); d.current.setValue(5)
+    shot(d, "14_add_custom_item"); d._accept()
+when_modal(add_podcast); win.add_btn.click(); app.processEvents()
+pod = next(i for i in store.items if i.title == "Huberman Lab")
+ptype = store.type_of(pod.type)
+assert ptype.name == "Podcast" and ptype.color == "#9CDCFE" and pod.current == 5
+card = card_of(pod.id)
+assert card.findChild(M.TypeTag).text() == "PODCAST"
+assert "5 / 40 episodes" in [l.text() for l in card.findChildren(M.QLabel) if "episodes" in l.text()][0]
+assert "Podcast" in [b.text() for b in win.filter_group.buttons()]           # its filter appears
+win.set_filter("Podcast"); assert [c.it.id for c in cards()] == [pod.id]; win.set_filter("All")
+u = M.UpdateDialog(win, store, pod)
+assert "Listened today" in [l.text() for l in u.findChildren(M.QLabel)]
+assert [b.text() for b in u.findChildren(M.QPushButton) if b.text().startswith("+")] == ["+1", "+3"]
+u.add.setValue(3); u._accept(); assert pod.current == 8 and store.log[-1].unit == "episodes"
+
+# manage types: rename, wording, can't delete while used, delete when unused
+def manage(td):
+    assert isinstance(td, M.TypesDialog)
+    rows = [r for r in td.findChildren(M.QFrame) if r.objectName() == "TaskRow"]
+    assert len(rows) == len(store.types) == 6
+    shot(td, "15_track_types")
+    def rename(ed):
+        own = ed.color_group.checkedButton()
+        assert own.property("key") == "#9CDCFE" and own.isEnabled()           # its own colour stays selectable
+        ed.name.setText("Podcasts"); ed._accept()
+    when_modal(rename); td._edit(ptype)
+    assert ptype.name == "Podcasts" and store.get(pod.id).type == ptype.key
+    td._delete(ptype); assert "still use this type" in td.error.text() and ptype in store.types
+    spare = store.add_type("Spare", unit="things"); td.rebuild()
+    orig = QMessageBox.question
+    QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+    td._delete(spare)
+    QMessageBox.question = orig
+    assert spare not in store.types
+    td.accept()
+d = M.SettingsDialog(win)
+when_modal(manage)
+[b for b in d.findChildren(M.QPushButton) if b.text() == "Manage track types…"][0].click()
+app.processEvents(); d.close()
+assert card_of(pod.id).findChild(M.TypeTag).text() == "PODCASTS"             # cards follow the rename
+win.toast.hide(); shot(win, "16_custom_type_card")
 
 # reload from the database matches
 s2 = Store(store.path)
 assert [(i.title, i.status, i.current, i.total, i.pinned) for i in s2.items] == \
        [(i.title, i.status, i.current, i.total, i.pinned) for i in store.items]
+assert s2.types == store.types
 assert [(i.title, i.status, i.current) for i in s2.items] == [(i.title, i.status, i.current) for i in store.items]
 print("UI checks passed. items:", [(i.type, i.title, i.status, i.current, i.total) for i in store.items])
 print("screenshots:", OUT)

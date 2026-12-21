@@ -386,7 +386,7 @@ def test_restore_from_keeps_current_data_in_backups():
 def test_screen_episodes_like_a_book():
     s = fresh()
     sh = s.add_item("Screen", "Dark", total=26, current=12)
-    assert sh.total == 26 and sh.current == 12 and sh.unit == "episodes" and sh.status == "Active"
+    assert sh.total == 26 and sh.current == 12 and s.unit(sh) == "episodes" and sh.status == "Active"
     s.set_progress(sh.id, 15); assert sh.current == 15 and s.log[-1].unit == "episodes"
     s.set_progress(sh.id, 26); assert sh.status == "Completed"
     # more episodes come out: raising the total reopens it
@@ -399,7 +399,7 @@ def test_screen_episodes_like_a_book():
 def test_surah_type_and_checklist_mode():
     s = fresh()
     su = s.add_item("Surah", "Al-Mulk", total=30)
-    assert su.unit == "ayahs" and su.total == 30
+    assert s.unit(su) == "ayahs" and su.total == 30
     t1, t2, t3 = (s.add_task(su.id, f"Ayah {a}") for a in ("1-10", "11-20", "21-30"))
     s.set_use_checklist(su.id, True)
     assert s.checklist_drives(su) and su.current == 0
@@ -434,6 +434,144 @@ def test_pinning_order_and_unpin_on_complete():
     assert Store(s.path).get(c.id).pinned is False
     s.set_pinned(b.id, True)
     assert Store(s.path).get(b.id).pinned is True
+
+
+def test_builtin_types_seeded_and_editable():
+    s = fresh()
+    assert [t.key for t in s.types] == ["Project", "Book", "Course", "Surah", "Screen"]
+    b = s.add_item("Book", "B", total=100, current=10)
+    s.update_type("Book", "Reading", unit="pages", total_label="How many pages?", quick_steps="2, 4")
+    s2 = Store(s.path)
+    t = s2.type_of("Book")
+    assert (t.name, t.text("total"), t.text("current"), t.steps()) == \
+        ("Reading", "How many pages?", "Pages already read", [2, 4])     # empty labels keep their default
+    assert s2.get(b.id).type == "Book" and s2.get(b.id).current == 10        # renaming never touches items
+
+
+def test_custom_type_add_use_and_persist():
+    s = fresh()
+    t = s.add_type("Podcast", unit="episodes", add_label="Listened today", quick_steps="1, 3, x, 0, 3")
+    assert t.key.startswith("t_") and t.color and t.steps() == [1, 3]
+    assert t.text("total") == "Total episodes" and t.text("add") == "Listened today"
+    p = s.add_item(t.key, "Huberman Lab", total=40, current=5)
+    s.set_progress(p.id, 8)
+    assert s.unit(p) == "episodes" and s.log[-1].unit == "episodes"
+    w = s.add_type("Fitness goal", percent=True)
+    g = s.add_item(w.key, "Run 10k", total=999, current=30)
+    assert g.total == 100 and s.unit(g) == "%"                              # percent types are out of 100
+    s2 = Store(s.path)
+    assert [x.name for x in s2.types][-2:] == ["Podcast", "Fitness goal"]
+    assert s2.get(p.id).current == 8 and s2.type_of(p.type).name == "Podcast"
+    for bad, fields in (("", {}), ("podcast", {}), ("Empty unit", {"unit": ""})):
+        try:
+            s.add_type(bad, **fields)
+            raise AssertionError(f"accepted {bad!r}")
+        except ValueError:
+            pass
+
+
+def test_type_delete_only_when_unused_and_move():
+    s = fresh()
+    t = s.add_type("Article", unit="articles")
+    a = s.add_item(t.key, "Read 20 articles", total=20)
+    try:
+        s.delete_type(t.key)
+        raise AssertionError("deleted a type in use")
+    except ValueError as exc:
+        assert "1 item still use" in str(exc)
+    s.update_item(a.id, type_="Book", title=a.title, total=20, current=0, notes="")
+    s.delete_type(t.key)
+    assert all(x.key != t.key for x in s.types) and s.get(a.id).type == "Book"
+    s.move_type("Screen", -1)
+    assert [x.key for x in s.types][3:5] == ["Screen", "Surah"]
+    assert [x.key for x in Store(s.path).types][3:5] == ["Screen", "Surah"]
+
+
+def test_type_switch_to_percent_rescales_items():
+    s = fresh()
+    t = s.add_type("Course hours", unit="hours")
+    c = s.add_item(t.key, "C", total=40, current=10)
+    s.update_type(t.key, "Course hours", percent=True)
+    assert (c.current, c.total) == (25, 100) and s.unit(c) == "%"
+
+
+def test_old_database_without_types_and_unknown_type_kept():
+    s = fresh()
+    s.add_item("Book", "Kept", total=10)
+    con = sqlite3.connect(s.path)
+    con.execute("DROP TABLE types")
+    con.execute("UPDATE items SET type = 'Podcast'")      # a type the app doesn't know
+    con.commit()
+    con.close()
+    s2 = Store(s.path)
+    it = s2.items[0]
+    assert it.type == "Podcast" and s2.type_of("Podcast").name == "Podcast"    # made a type for it, nothing lost
+    assert [t.key for t in s2.types][:5] == ["Project", "Book", "Course", "Surah", "Screen"]
+    assert "types" in tables(s2.path)
+
+
+def test_type_colours_are_unique():
+    s = fresh()
+    colours = lambda st: [t.color for t in st.types]
+    assert len(set(colours(s))) == len(s.types)
+    try:
+        s.add_type("Clash", unit="x", color="#3794ff")            # Project's colour (any case)
+        raise AssertionError("accepted a taken colour")
+    except ValueError as exc:
+        assert "already used by “Project”" in str(exc)
+    try:
+        s.update_type("Book", "Book", unit="pages", color="#C586C0")   # Course's colour
+        raise AssertionError("accepted a taken colour on edit")
+    except ValueError:
+        pass
+    s.update_type("Book", "Book", unit="pages", color="#4EC9B0")       # keeping its own colour is fine
+    for n in range(30):                                                # far past the 18-colour palette
+        s.add_type(f"Type {n}", unit="things")
+    assert len(set(c.upper() for c in colours(s))) == len(s.types) == 35
+    assert len(set(colours(Store(s.path)))) == 35
+
+
+def test_duplicate_colours_fixed_on_load():
+    s = fresh()
+    s.add_type("Podcast", unit="episodes")
+    con = sqlite3.connect(s.path)
+    con.execute("UPDATE types SET color = '#3794ff' WHERE key IN ('Book', 'Course')")   # clash with Project
+    con.execute("UPDATE types SET color = 'not a colour' WHERE name = 'Podcast'")
+    con.commit()
+    con.close()
+    s2 = Store(s.path)
+    cs = [t.color for t in s2.types]
+    assert s2.type_of("Project").color == "#3794FF"                     # the first one keeps its colour
+    assert len(set(cs)) == len(cs) and all(c.startswith("#") and len(c) == 7 for c in cs)
+    assert [r["color"] for r in storage._read_db(s.path)[3]] == cs       # the fix was saved
+
+
+def test_checklist_steps_reorder_and_move_between_columns():
+    s = fresh()
+    p = s.add_item("Project", "P", use_checklist=True)
+    other = s.add_item("Project", "Other", use_checklist=True)
+    a, b, c, d = (s.add_task(p.id, x) for x in "ABCD")
+    o1 = s.add_task(other.id, "other step")
+    order = lambda done=False: [t.text for t in s.tasks_for(p.id) if t.done == done]
+    s.move_task(d.id, False, 1)                     # last -> second
+    assert order() == ["A", "D", "B", "C"]
+    s.move_task(a.id, False, 99)                    # first -> end (index past the end)
+    assert order() == ["D", "B", "C", "A"]
+    s.move_task(c.id, False, 0)
+    assert order() == ["C", "D", "B", "A"] and p.current == 0
+    assert s.move_task(b.id, True, 0) is False      # drag to Completed = tick it
+    assert b.done and b.done_on and p.current == 25 and order(True) == ["B"]
+    s.move_task(c.id, True, 0)                      # completed column has its own order
+    assert order(True) == ["C", "B"]
+    s.move_task(b.id, False, 0)                     # back to Plan = untick it
+    assert not b.done and b.done_on == "" and order() == ["B", "D", "A"]
+    for t in (b, d):
+        s.move_task(t.id, True, 5)
+    assert s.move_task(a.id, True, 0) is True and p.status == "Completed"   # last step dragged across
+    assert [t.text for t in s.tasks_for(other.id)] == ["other step"]         # other items untouched
+    s2 = Store(s.path)
+    assert [t.text for t in s2.tasks_for(p.id) if t.done] == ["A", "C", "B", "D"]   # order saved
+    assert s.move_task("nope", True, 0) is False
 
 
 if __name__ == "__main__":

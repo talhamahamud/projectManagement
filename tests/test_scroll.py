@@ -27,6 +27,8 @@ for i in range(12):
     st.add_item("Book", f"Book {i}", 300, 10)
 chk = st.add_item("Project", "Checklist project", use_checklist=True)
 st.add_task(chk.id, "step")
+for i in range(16):
+    st.add_habit(f"Habit {i}", days=30)
 win = M.MainWindow(st)
 win.resize(1100, 740)
 win.move(-5000, 100)
@@ -56,7 +58,7 @@ def card(title):
     return next(c for c in win.findChildren(M.ItemCard) if c.isVisible() and c.it.title == title)
 
 
-def check(name, action, dialog_fn=None):
+def check(name, action, dialog_fn=None, sb=sb):
     sb.setValue(sb.maximum() // 2)
     pump()
     before = sb.value()
@@ -95,5 +97,27 @@ check("Edit", lambda: win.edit_item(card("Book 5").it.id), lambda d: d._accept()
 check("pin button", lambda: QTest.mouseClick(card("Book 8").pin_btn, Qt.LeftButton))
 check("unpin button", lambda: QTest.mouseClick(card("Book 8").pin_btn, Qt.LeftButton))
 check("menu: move to Planned", lambda: win.plan(card("Book 4").it.id))
+
+# habits: ticking / unticking today or opening the days keeps the list where it was
+win.show_page("H_Active")
+pump()
+hsb = win.habits_view.scroll.verticalScrollBar()
+assert hsb.maximum() > 0, "the habit list should be long enough to scroll"
+
+
+def habit_row(title):
+    return next(r for r in win.habits_view.rows if r.h.title == title)
+
+
+def tick(title):
+    c = habit_row(title).check
+    c.setFocus()
+    QTest.mouseClick(c, Qt.LeftButton)
+
+
+check("habit: tick today", lambda: tick("Habit 9"), sb=hsb)
+check("habit: tick another", lambda: tick("Habit 10"), sb=hsb)
+check("habit: untick", lambda: tick("Habit 9"), sb=hsb)
+check("habit: open days", lambda: win.open_habit_days(habit_row("Habit 11").h.id), lambda d: d.accept(), sb=hsb)
 win.close()
 print("\nScroll checks passed.")

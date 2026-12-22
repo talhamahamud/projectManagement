@@ -515,6 +515,155 @@ app.processEvents(); d.close()
 assert card_of(pod.id).findChild(M.TypeTag).text() == "PODCASTS"             # cards follow the rename
 win.toast.hide(); shot(win, "16_custom_type_card")
 
+# ================= Habits =================
+import storage
+from datetime import date, timedelta
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+REAL_TODAY = storage.today
+T0 = date.fromisoformat(REAL_TODAY())
+def ago(n): return (T0 - timedelta(days=n)).isoformat()
+def set_today(iso): storage.today = (lambda: iso) if iso else REAL_TODAY
+def hrows(): return list(win.habits_view.rows)
+def hrow(title): return next(r for r in hrows() if r.h.title == title)
+
+win.nav["H_Active"].click(); app.processEvents()
+assert win.page == "H_Active" and win.stack.currentIndex() == 1
+assert win.page_title.text() == "Habit I Want To Build" and "Build a habit" in win.page_sub.text()
+assert win.add_btn.text() == "+  New habit" and win.habits_view.add_box.isVisible()
+
+# type a habit in the To Do style box, press Enter, pick the days in the dialog
+def fill_habit(d):
+    assert isinstance(d, M.HabitDialog) and d.title.text() == "Read Quran after Fajr"
+    assert M.checked_text(d.when) == "Start today"
+    [b for b in d.findChildren(M.QPushButton) if b.property("days") == 21][0].click()
+    assert d.days.value() == 21
+    d.notes.setText("after Fajr")
+    shot(d, "18_add_habit"); d.ok.click()
+when_modal(fill_habit)
+win.habits_view.add_box.setText("Read Quran after Fajr")
+win.habits_view.add_box.returnPressed.emit(); app.processEvents()
+quran = store.habits[0]
+assert (quran.days, quran.status, quran.start, quran.notes) == (21, "Active", REAL_TODAY(), "after Fajr")
+assert win.habits_view.add_box.text() == "" and [r.h.title for r in hrows()] == ["Read Quran after Fajr"]
+assert win.nav["H_Active"].text().endswith("1")
+
+# validation: no name keeps the dialog open
+d = M.HabitDialog(win); d.ok.click(); assert d.error.text() and d.result() == 0 and len(store.habits) == 1
+
+# tick today with the round check: it moves to "Done today", struck through
+hrow("Read Quran after Fajr").check.click(); app.processEvents()
+assert REAL_TODAY() in quran.done_days and "1 of 1 done today" in win.page_sub.text()
+assert win.habits_view.done_head is not None and "Done today" in win.habits_view.done_head.text()
+assert hrow("Read Quran after Fajr").findChild(M.QLabel, "HabitTitleDone").font().strikeOut()
+win.habits_view.done_head.click(); app.processEvents()          # collapse the group
+assert hrows() == [] and "▸" in win.habits_view.done_head.text()
+win.habits_view.done_head.click(); app.processEvents()
+assert len(hrows()) == 1
+hrow("Read Quran after Fajr").check.click(); app.processEvents()   # untick
+assert REAL_TODAY() not in quran.done_days and win.habits_view.done_head is None
+
+# a habit started 4 days ago with forgotten days: the missed link opens the days, tick one there
+set_today(ago(4)); walk = store.add_habit("Walk 30 minutes", days=5); set_today(None)
+store.set_habit_day(walk.id, ago(4), True); store.set_habit_day(walk.id, ago(3), True)
+win.refresh()
+r = hrow("Walk 30 minutes")
+assert r.missed_btn is not None and "2 missed days" in r.missed_btn.text()
+def tick_forgotten(d):
+    assert isinstance(d, M.HabitDaysDialog) and len(d.cells) == 5
+    assert d.cells[ago(2)].property("state") == "missed" and d.cells[ago(0)].property("state") == "today"
+    d.cells[ago(2)].click()
+    assert d.cells[ago(2)].property("state") == "done" and "3 of 5 days done" in d.summary.text()
+    shot(d, "19_habit_days"); d.accept()
+when_modal(tick_forgotten); r.missed_btn.click(); app.processEvents()
+assert ago(2) in walk.done_days and "1 missed day" in hrow("Walk 30 minutes").missed_btn.text()
+shot(win, "20_habits_today")
+
+# clicking the row itself opens the days too; ticking the last days completes the habit
+got = []
+def finish_walk(d):
+    d.cells[ago(1)].click(); d.cells[ago(0)].click()
+    got.append(d.summary.text()); d.accept()
+when_modal(finish_walk)
+QTest.mouseClick(hrow("Walk 30 minutes"), Qt.LeftButton, pos=hrow("Walk 30 minutes").rect().center() - M.QPoint(150, 0))
+app.processEvents()
+assert walk.status == "Completed" and walk.completed == REAL_TODAY() and "completed" in got[0]
+assert win.toast.isVisible() and "habit built" in win.toast.text()
+assert [r.h.title for r in hrows()] == ["Read Quran after Fajr"]
+
+# completed: not satisfied -> Extend
+win.nav["H_Completed"].click(); app.processEvents()
+assert win.page_title.text() == "Completed habits" and not win.habits_view.add_box.isVisible()
+assert [r.h.title for r in hrows()] == ["Walk 30 minutes"]
+d = M.HabitDaysDialog(win, walk)                                   # read-only once completed
+assert not any(c.isEnabled() for c in d.cells.values()) and "Extend" in d.hint.text(); d.close()
+shot(win, "21_habits_completed")
+def extend(d):
+    assert isinstance(d, M.ExtendDialog)
+    [b for b in d.findChildren(M.QPushButton) if b.property("days") == 7][0].click()
+    assert "12 days" in d.total.text()
+    shot(d, "22_extend"); d._save()
+when_modal(extend)
+[b for b in hrow("Walk 30 minutes").findChildren(M.QPushButton) if b.text() == "Extend…"][0].click()
+app.processEvents()
+assert walk.status == "Active" and walk.days == 12 and walk.completed == "" and len(walk.done_days) == 5
+d = M.HabitDaysDialog(win, walk)                                   # the extra days are coming up
+tomorrow = d.cells[(T0 + timedelta(days=1)).isoformat()]
+assert len(d.cells) == 12 and tomorrow.property("state") == "future" and not tomorrow.isEnabled(); d.close()
+assert hrows() == []
+
+# future habits: "+ Plan habit" defaults to later; Start moves it to today's list
+win.nav["H_Planned"].click(); app.processEvents()
+assert win.add_btn.text() == "+  Plan habit"
+def plan(d):
+    assert M.checked_text(d.when) == "Plan for later"
+    d.title.setText("Learn 5 Arabic words"); d.days.setValue(40); d.ok.click()
+when_modal(plan); win.add_btn.click(); app.processEvents()
+arabic = next(h for h in store.habits if h.title == "Learn 5 Arabic words")
+assert arabic.status == "Planned" and not hrow("Learn 5 Arabic words").check.isEnabled()
+shot(win, "23_habits_future")
+[b for b in hrow("Learn 5 Arabic words").findChildren(M.QPushButton) if b.text() == "Start"][0].click()
+app.processEvents()
+assert arabic.status == "Active" and arabic.start == REAL_TODAY() and hrows() == []
+
+# menus build; edit moves day 1; delete asks first
+win.nav["H_Active"].click(); app.processEvents()
+QTimer.singleShot(50, close_menu)
+[b for b in hrow("Learn 5 Arabic words").findChildren(M.QPushButton) if b.text() == "⋯"][0].click()
+def edit_start(d):
+    assert isinstance(d, M.HabitDialog) and d.start is not None
+    d.start.setDate(M.QDate.fromString(ago(2), "yyyy-MM-dd")); d.ok.click()
+when_modal(edit_start); win.edit_habit(arabic.id); app.processEvents()
+assert arabic.start == ago(2) and store.habit_day(arabic) == 3 and len(store.habit_missed(arabic)) == 2
+win.plan_habit(arabic.id); assert arabic.status == "Planned"
+orig = QMessageBox.question
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Cancel)
+win.delete_habit(arabic.id); assert store.habit(arabic.id)
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+win.delete_habit(arabic.id); assert store.habit(arabic.id) is None
+QMessageBox.question = orig
+
+# a new day: today's ticks start empty again (yesterday's tick is kept)
+hrow("Read Quran after Fajr").check.click(); app.processEvents()
+assert win.habits_view.done_head is not None
+set_today((T0 + timedelta(days=1)).isoformat()); win._check_new_day(); app.processEvents()
+assert win.habits_view.done_head is None and store.habit_done(quran) == 1
+assert "0 of 2 done today" in win.page_sub.text(), win.page_sub.text()
+assert hrow("Read Quran after Fajr").missed_btn is None          # yesterday was ticked
+set_today(None); win._check_new_day(); app.processEvents()
+
+# Ctrl+N on a habit page adds a habit, not an item; library pages are unchanged
+n_items = len(store.items)
+def cancel(d):
+    assert isinstance(d, M.HabitDialog); d.reject()
+when_modal(cancel); win.add_item(); app.processEvents()
+assert len(store.items) == n_items
+win.nav["Active"].click(); app.processEvents()
+assert win.stack.currentIndex() == 0 and win.page_title.text() == "In progress" and cards()
+sh = Store(store.path)
+assert [(h.title, h.status, h.days, h.start, h.done_days) for h in sh.habits] == \
+       [(h.title, h.status, h.days, h.start, h.done_days) for h in store.habits]
+
 # reload from the database matches
 s2 = Store(store.path)
 assert [(i.title, i.status, i.current, i.total, i.pinned) for i in s2.items] == \

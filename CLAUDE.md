@@ -3,7 +3,7 @@
 A personal Windows desktop app to track anything with a progress bar. **Track types are fully customisable**
 (name, colour, % or a count, unit, all wording, quick buttons). It starts with five: **Project** (%), **Book** (pages),
 **Course** (lessons), **Surah** (ayahs) and **Screen** (TV series / anime, by episode).
-Single user, the owner's own PC. Python 3.12 + PySide6 (Qt) UI, all data stored in a SQLite database
+There's also a **habit tracker** (sidebar section HABITS). Single user, the owner's own PC. Python 3.12 + PySide6 (Qt) UI, all data stored in a SQLite database
 (`data/tracker.db`), with an optional identical copy in a folder the owner picks (their Google Drive folder).
 Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
 
@@ -31,6 +31,12 @@ Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
   copy of the data folder from before the switch is in `C:\Users\User\Documents\Tracker_data_backup_before_database_2026-12-20`.
 - The app can open automatically when the PC starts. That option, the backup folder and the data folder are in the
   Settings window behind the gear button at the bottom of the sidebar.
+- **Habit tracker**: a sidebar section **HABITS** under LIBRARY with three pages: **Habit I Want To Build**
+  (the owner's exact title; today's checklist), **Future habits** (to build later) and **Completed habits**.
+  Microsoft To Do style: a centred column (max 720 px) with an "Add a habit" box, round tick circles, and a
+  collapsible "Done today" group. Each habit has a number of days; progress = days ticked / days.
+  Every new day starts unticked. Forgotten days can be ticked later (the days window). A completed habit can be
+  **extended** ("Extend…") when the owner isn't satisfied, which puts it back in Habit I Want To Build.
 - **Recheck every function after changes** (see Testing). The owner asked for this explicitly.
 
 ## Files
@@ -39,7 +45,7 @@ Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
 | `main.py` | The whole UI: theme, widgets, dialogs, main window, Windows integration, `main()` |
 | `storage.py` | Data model, SQLite persistence and the backup-copy mirror (`Store`). No Qt in here. |
 | `surahs.py` | The 114 surahs with ayah counts (6236 in total, checked by an assert); `find()` matches "67", "mulk", "Al-Mulk" |
-| `tests/test_storage.py` | 33 logic tests for `Store`: database, Excel import, backup copy, track types (temporary files only) |
+| `tests/test_storage.py` | 36 logic tests for `Store`: database, Excel import, backup copy, track types, habits (temporary files only) |
 | `tests/test_ui.py` | Drives the real UI off-screen (clicks, dialogs, menus, filters). Saves screenshots to a temp folder for visual review. |
 | `tests/test_scroll.py` | Checks the list keeps its scroll position after Update / New / Edit / pin / menu actions. Uses a **real** window placed off-screen (x=-5000) that closes itself; temp data only. |
 | `tests/test_autostart.py` | Tests the startup feature. **Writes the real HKCU Run key**, then restores the previous value. |
@@ -61,7 +67,11 @@ SQLite file, `journal_mode=DELETE` (one self-contained file, safe to copy). Tabl
   Items store the type **key**, so renaming never touches items. The five built-in keys are `Project, Book, Course,
   Surah, Screen` (`BUILTIN_TYPES`, seeded into new databases and into databases from before this table existed);
   new types get `t_<id>`. Empty labels fall back to defaults from `unit` (`TrackType.text()`).
-- **meta**: `schema_version` = 2.
+- **habits**: `id, position, title, days, status (Active|Planned|Completed), start, notes, created, completed, updated`.
+  `start` is day 1 (ISO date), `""` while Planned.
+- **habit_days**: `habit_id, day` (primary key both). One row per ticked day.
+- **meta**: `schema_version` = 3 (3 added the habit tables; older databases get them on the next save,
+  `_read_habits()` returns empty lists when they're missing).
 - `position` / `seq` keep the in-memory order. Dates are ISO text (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`), booleans 0/1.
 - `save()` rewrites all tables in **one transaction** (all or nothing), then calls `sync_mirror()`. The data is small,
   so a full rewrite is fine. A failure (`sqlite3.Error`/`OSError`) keeps `dirty=True` and sets `save_error`; the UI
@@ -114,6 +124,24 @@ Rules implemented in `Store`:
 - Editing a Completed item so that `current < total` (e.g. raising a finished show's total when new episodes come out) reopens it.
 - **Pinning**: `set_pinned()` doesn't touch `updated`. `items_by()` sorts pinned items first (stable sort, keeping the
   normal order inside each group). Completing an item unpins it.
+- **Habits** (`Habit` dataclass, `done_days` = set of ISO dates; read by `_read_habits`/`_ingest_habits`, kept
+  separate from `_read_db`, which still returns 4 lists):
+  - `add_habit(title, days, planned=False, notes)`, `update_habit(id, title=, days=, notes=, start=)`,
+    `set_habit_day(id, iso, done)`, `start_habit`, `plan_habit`, `complete_habit` (by hand), `extend_habit(id, n)`,
+    `delete_habit`.
+  - Queries: `habits_by(status)`, `habit_count`, `habit_done(h)` (ticks from `start` to today),
+    `habit_day(h)` (today is day N), `habit_date(h, n)`, `habit_streak(h)`, `habit_missed(h)`.
+  - Only **Active** habits can be ticked, and only days from `start` up to today (`ValueError` otherwise).
+    Ticking the same day twice counts once.
+  - It completes when `habit_done >= days`, so missed days don't end it. Days can run past the planned length
+    (shown as "Day 34").
+  - Extending (or editing to more days than ticked) reopens a Completed habit; editing to fewer completes it.
+    Same days → status unchanged.
+  - Moving to Planned clears `start`. Restarting gives a new day 1, and older ticks are kept but don't count.
+  - `days` is 1..`MAX_HABIT_DAYS` (3650).
+  - All habit code calls `storage.today()` at call time, so tests swap `storage.today` to simulate other days
+    (`fake_today` in `test_storage.py`, `set_today` in `test_ui.py`). `main.py` also uses `storage.today()`.
+  - Habit ticks are **not** written to `log`.
 - Every mutating method calls `_commit()`, which saves immediately (and updates the backup copy).
 - On load, rows go through `_ingest()`, which is tolerant (bad types, out-of-range values, orphan steps are fixed or skipped).
 
@@ -162,6 +190,22 @@ Rules implemented in `Store`:
   - `MainWindow.update_progress()` routes by mode: checklist → `open_checklist()`, numbers → `UpdateDialog`.
     The card's progress bar does the same (not clickable for a Completed Numbers item). The "⋯" menu shows
     "Open checklist" or "Update progress…" accordingly.
+- **Habits UI** (`main.py`, section "habits"):
+  - `HABIT_PAGES` keys `H_Active` / `H_Planned` / `H_Completed` share `nav_group` with the library pages.
+  - `MainWindow.stack` (`QStackedWidget`): index 0 is the library (tiles, filters, card list), index 1 is
+    `HabitsView`. `refresh()` routes to `_refresh_habits()` on habit pages (`is_habit_page()`).
+    "+ New" / Ctrl+N add a habit there.
+  - `HabitsView`: the centred column, `add_box` (Enter opens `HabitDialog` with the name filled in), `rows`,
+    and `done_head` (the collapsible "Done today" button). It keeps the scroll position the same way as
+    `refresh()`.
+  - `HabitRow`: a `CheckCircle` (a painted round tick: green when done, dashed when not started), title (struck
+    through when done today), meta line, and "N missed days, tick them" (`missed_btn`). On the right: a mini bar
+    and %, Start / Extend…, and a "⋯" menu. Clicking the row opens the days window.
+  - `HabitDialog`: add or edit. Name, days spin with quick buttons 7/21/30/40/66/100 (`days` property), Start
+    today / Plan for later; when editing, "Day 1 was" (`QDateEdit`, max today) and an optional note.
+  - `HabitDaysDialog`: one `DayCell` per day, 7 per row. Its `state` property is done / missed / today / future,
+    styled in `STYLE`. Clicking ticks or unticks; read-only unless Active. "Extend timeline…" opens `ExtendDialog`.
+  - `MainWindow.day_timer` (30 s) calls `_check_new_day()`, which refreshes after midnight so today starts unticked.
 - `button(text, name, slot)` connects `clicked`, which passes a `checked` bool to the slot. Never wire it straight to a
   method with an optional first argument (e.g. `choose_folder(folder=None)` got `False` and did nothing): use
   `lambda: self.method()`. Tests should click the real button, not just call the method.
@@ -264,3 +308,8 @@ Google Drive for desktop is installed: drive `G:`, folder `G:\My Drive`. There's
 - 2026-12-21: checklist steps can be reordered by drag and drop (within a column and across, which ticks/unticks);
   `Store.move_task`, `TaskRow`, `DropList`. The order is saved. Rebuilt the exe. The owner's data was unchanged
   (15 items, 38 steps, 52 history entries); backup: `...\tracker_before_step_reorder_2026-12-21.db`.
+- 2026-12-23: added the habit tracker (sidebar HABITS: Habit I Want To Build / Future habits / Completed habits),
+  tables `habits` + `habit_days`, schema 3, the days window with back-ticking, and extend. Added 3 storage tests,
+  UI habit tests (screenshots 18–23) and 4 habit scroll checks. Rebuilt the exe.
+  The owner's data was unchanged (17 items, 73 steps, 75 history entries, 6 types, 0 habits); backup:
+  `...\tracker_before_habits_2026-12-23.db`.

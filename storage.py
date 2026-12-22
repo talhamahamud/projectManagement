@@ -5,6 +5,7 @@ All data lives in one SQLite database file, data/tracker.db (the MAIN copy), wit
   tasks  - plan / completed checklist steps for an item
   log    - one row per progress update (your daily history)
   meta   - schema version etc.
+  habits / habit_days - the habit tracker: each habit, and one row per day it was ticked
 
 Optionally a second, identical copy is kept in a folder of the user's choice (e.g. a Google Drive
 folder): the "mirror". The main copy always wins: after every save, and at start-up, the mirror is
@@ -33,7 +34,7 @@ CHECKLIST_UNIT = "checklist"     # log unit for checklist-driven changes (kept o
 DB_NAME = "tracker.db"
 OLD_EXCEL_NAME = "tracker.xlsx"                          # before 2026-12-20 the data lived here
 OLD_EXCEL_DONE = "tracker_excel_before_database.xlsx"   # ...and is renamed to this after import
-SCHEMA_VERSION = "2"      # 2: track types are data (table `types`) instead of five fixed ones
+SCHEMA_VERSION = "3"      # 2: track types are data (table `types`); 3: habits (tables `habits`, `habit_days`)
 KEEP_BACKUPS = 14
 
 SCHEMA = """
@@ -54,7 +55,14 @@ CREATE TABLE IF NOT EXISTS types (
     key TEXT PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL,
     unit TEXT NOT NULL, percent INTEGER NOT NULL, total_label TEXT NOT NULL, current_label TEXT NOT NULL,
     add_label TEXT NOT NULL, set_label TEXT NOT NULL, title_hint TEXT NOT NULL, quick_steps TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS habits (
+    id TEXT PRIMARY KEY, position INTEGER NOT NULL, title TEXT NOT NULL, days INTEGER NOT NULL,
+    status TEXT NOT NULL, start TEXT NOT NULL, notes TEXT NOT NULL, created TEXT NOT NULL,
+    completed TEXT NOT NULL, updated TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS habit_days (
+    habit_id TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (habit_id, day));
 """
+MAX_HABIT_DAYS = 3650
 TYPE_COLS = ("key", "name", "color", "unit", "percent", "total_label", "current_label",
              "add_label", "set_label", "title_hint", "quick_steps")
 # colours offered for track types (VS Code Dark+ syntax colours); green is kept for "completed"
@@ -259,6 +267,23 @@ class LogEntry:
     unit: str
 
 
+@dataclass
+class Habit:
+    """A habit to build for `days` days. Each day it's done is ticked (done_days, ISO dates).
+    Day 1 is `start`; days from start to today can be ticked, so a forgotten day can be ticked later.
+    It's Completed once `days` days are ticked (or when marked completed); extending adds days."""
+    id: str
+    title: str
+    days: int = 30
+    status: str = "Active"       # Active | Planned (to build later) | Completed
+    start: str = ""              # ISO date of day 1; "" while planned
+    notes: str = ""
+    created: str = field(default_factory=today)
+    completed: str = ""
+    updated: str = field(default_factory=now)
+    done_days: set = field(default_factory=set)
+
+
 # ---------------------------------------------------------------- store
 def _connect(path: str) -> sqlite3.Connection:
     con = sqlite3.connect(path, timeout=5)
@@ -285,6 +310,20 @@ def _read_db(path: str) -> tuple[list[dict], list[dict], list[dict], list[dict]]
         types = ([dict(r) for r in con.execute("SELECT * FROM types ORDER BY position")]
                  if "types" in names else [])
         return items, tasks, log, types
+    finally:
+        con.close()
+
+
+def _read_habits(path: str) -> tuple[list[dict], list[dict]]:
+    """Raw habit rows (empty for databases from before habits existed)."""
+    con = _connect(path)
+    try:
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        habits = ([dict(r) for r in con.execute("SELECT * FROM habits ORDER BY position")]
+                  if "habits" in names else [])
+        days = ([dict(r) for r in con.execute("SELECT * FROM habit_days ORDER BY habit_id, day")]
+                if "habit_days" in names else [])
+        return habits, days
     finally:
         con.close()
 
@@ -331,6 +370,7 @@ class Store:
         self.tasks: list[Task] = []
         self.log: list[LogEntry] = []
         self.types: list[TrackType] = []
+        self.habits: list[Habit] = []
         self.dirty = False          # True when changes are waiting to be written
         self.save_error = ""        # last save problem
         self.load_warning = ""      # set if a damaged file had to be set aside
@@ -367,11 +407,13 @@ class Store:
     def _load_db(self):
         try:
             self._ingest(*_read_db(self.path))
+            self._ingest_habits(*_read_habits(self.path))
         except sqlite3.DatabaseError as exc:   # damaged / not a database
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             bad = self.path.replace(".db", f"_damaged_{stamp}.db")
             shutil.move(self.path, bad)
             self.items, self.tasks, self.log, self.types = [], [], [], [dataclasses.replace(t) for t in BUILTIN_TYPES]
+            self.habits = []
             self.load_warning = (f"The database could not be read ({exc}).\n"
                                  f"It was kept as:\n{bad}\nA new empty database was created; "
                                  f"you can restore from the backups folder or the backup copy.")
@@ -467,6 +509,29 @@ class Store:
                     it.status, it.completed = "Active", ""
                 self.dirty = True
 
+    def _ingest_habits(self, habit_rows, day_rows):
+        for row in habit_rows:
+            hid = _str(row.get("id")).strip()
+            title = _str(row.get("title")).strip()
+            if not hid or not title or any(h.id == hid for h in self.habits):
+                continue
+            status = _str(row.get("status")).strip().title()
+            status = status if status in STATUSES else "Active"
+            start = _iso_date(row.get("start"))
+            if status != "Planned" and not start:
+                start = _iso_date(row.get("created")) or today()
+            self.habits.append(Habit(
+                id=hid, title=title, days=max(1, min(MAX_HABIT_DAYS, _int(row.get("days"), 30))),
+                status=status, start=start, notes=_str(row.get("notes")),
+                created=_iso_date(row.get("created")) or today(),
+                completed=_iso_date(row.get("completed")) if status == "Completed" else "",
+                updated=_iso_dt(row.get("updated")) or now()))
+        by_id = {h.id: h for h in self.habits}
+        for row in day_rows:
+            h, day = by_id.get(_str(row.get("habit_id"))), _iso_date(row.get("day"))
+            if h and day:
+                h.done_days.add(day)
+
     def _unique_colors(self):
         """Give every type its own colour: the first type keeps a colour, later duplicates get a free one."""
         seen = set()
@@ -507,6 +572,15 @@ class Store:
                     con.execute("DELETE FROM tasks")
                     con.execute("DELETE FROM log")
                     con.execute("DELETE FROM types")
+                    con.execute("DELETE FROM habits")
+                    con.execute("DELETE FROM habit_days")
+                    con.executemany(
+                        "INSERT INTO habits VALUES (?,?,?,?,?,?,?,?,?,?)",
+                        [(h.id, n, h.title, h.days, h.status, h.start, h.notes, h.created, h.completed,
+                          h.updated) for n, h in enumerate(self.habits)])
+                    con.executemany(
+                        "INSERT INTO habit_days VALUES (?,?)",
+                        [(h.id, d) for h in self.habits for d in sorted(h.done_days)])
                     con.executemany(
                         "INSERT INTO types VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         [(t.key, n, t.name, t.color, t.unit, int(t.percent), t.total_label, t.current_label,
@@ -596,7 +670,7 @@ class Store:
                 keep = os.path.join(self.backup_dir, f"tracker_before_restore_{stamp}_{n}.db")
             shutil.copyfile(self.path, keep)
         os.replace(self.path + ".tmp", self.path)
-        self.items, self.tasks, self.log, self.types = [], [], [], []
+        self.items, self.tasks, self.log, self.types, self.habits = [], [], [], [], []
         self.dirty = False
         self._load_db()
         if self.dirty:
@@ -1007,3 +1081,171 @@ class Store:
             it.status = "Active"      # a step was un-ticked / added: back in progress
             it.completed = ""
         return self._apply_progress(it, value)
+
+    # ------------------------------------------------------------ habits
+    def habit(self, habit_id: str) -> Habit | None:
+        return next((h for h in self.habits if h.id == habit_id), None)
+
+    def habits_by(self, status: str) -> list[Habit]:
+        return [h for h in self.habits if h.status == status]
+
+    def habit_count(self, status: str) -> int:
+        return len(self.habits_by(status))
+
+    @staticmethod
+    def habit_done(h: Habit) -> int:
+        """Days ticked since day 1 (ticks from before a restart of the habit don't count)."""
+        if not h.start:
+            return 0
+        t = today()
+        return sum(1 for d in h.done_days if h.start <= d <= t)
+
+    @staticmethod
+    def habit_day(h: Habit) -> int:
+        """Which day of the habit today is (1 = the start day); 0 while planned."""
+        if not h.start:
+            return 0
+        return (date.fromisoformat(today()) - date.fromisoformat(h.start)).days + 1
+
+    @staticmethod
+    def habit_date(h: Habit, n: int) -> str:
+        """ISO date of day n (1-based)."""
+        return (date.fromisoformat(h.start) + timedelta(days=n - 1)).isoformat()
+
+    def habit_streak(self, h: Habit) -> int:
+        """Days in a row up to today (or yesterday, if today isn't ticked yet)."""
+        if not h.start:
+            return 0
+        d = date.fromisoformat(today())
+        if d.isoformat() not in h.done_days:
+            d -= timedelta(days=1)
+        n = 0
+        while d.isoformat() >= h.start and d.isoformat() in h.done_days:
+            n += 1
+            d -= timedelta(days=1)
+        return n
+
+    def habit_missed(self, h: Habit) -> list[str]:
+        """Days before today that weren't ticked (only while the habit is being built)."""
+        if h.status != "Active" or not h.start:
+            return []
+        out, d, t = [], date.fromisoformat(h.start), date.fromisoformat(today())
+        while d < t:
+            if d.isoformat() not in h.done_days:
+                out.append(d.isoformat())
+            d += timedelta(days=1)
+        return out
+
+    @staticmethod
+    def _habit_days(days) -> int:
+        n = _int(days, 0)
+        if not 1 <= n <= MAX_HABIT_DAYS:
+            raise ValueError(f"The number of days must be between 1 and {MAX_HABIT_DAYS}.")
+        return n
+
+    def _habit_check_done(self, h: Habit) -> bool:
+        """Complete an active habit when enough days are ticked. Returns True if it just completed."""
+        if h.status == "Active" and self.habit_done(h) >= h.days:
+            h.status, h.completed = "Completed", today()
+            return True
+        return False
+
+    def add_habit(self, title: str, days: int = 30, planned: bool = False, notes: str = "") -> Habit:
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("Give the habit a name.")
+        h = Habit(id=new_id(), title=title, days=self._habit_days(days),
+                  status="Planned" if planned else "Active",
+                  start="" if planned else today(), notes=(notes or "").strip())
+        self.habits.append(h)
+        self._commit()
+        return h
+
+    def update_habit(self, habit_id: str, *, title: str, days: int, notes: str = "",
+                     start: str | None = None) -> bool:
+        """Edit a habit. start (ISO, not after today) moves day 1 of an active / completed habit.
+        Returns True if the change completed it."""
+        h = self.habit(habit_id)
+        if not h:
+            return False
+        title = (title or "").strip()
+        if not title:
+            raise ValueError("Give the habit a name.")
+        days = self._habit_days(days)
+        if start is not None and h.status != "Planned":
+            start = _iso_date(start)
+            if not start or start > today():
+                raise ValueError("The start day can't be in the future.")
+            h.start = start
+        old_days = h.days
+        h.title, h.days, h.notes = title, days, (notes or "").strip()
+        # raising the days of a completed habit above what's ticked reopens it (like extending)
+        if h.status == "Completed" and days > old_days and self.habit_done(h) < days:
+            h.status, h.completed = "Active", ""
+        done_now = self._habit_check_done(h)
+        h.updated = now()
+        self._commit()
+        return done_now
+
+    def set_habit_day(self, habit_id: str, day: str, done: bool) -> bool:
+        """Tick / untick one day of an active habit (any day from day 1 to today).
+        Returns True if this completed the habit."""
+        h = self.habit(habit_id)
+        if not h or h.status != "Active":
+            return False
+        day = _iso_date(day)
+        if not day or day < h.start or day > today():
+            raise ValueError("Only days from the start of the habit up to today can be ticked.")
+        if done:
+            h.done_days.add(day)
+        else:
+            h.done_days.discard(day)
+        done_now = self._habit_check_done(h)
+        h.updated = now()
+        self._commit()
+        return done_now
+
+    def start_habit(self, habit_id: str):
+        h = self.habit(habit_id)
+        if h and h.status == "Planned":
+            h.status, h.start, h.completed, h.updated = "Active", today(), "", now()
+            self._habit_check_done(h)
+            self._commit()
+
+    def plan_habit(self, habit_id: str):
+        """Move a habit back to the future list (its ticked days are kept but no longer count)."""
+        h = self.habit(habit_id)
+        if h and h.status != "Planned":
+            h.status, h.start, h.completed, h.updated = "Planned", "", "", now()
+            self._commit()
+
+    def complete_habit(self, habit_id: str):
+        h = self.habit(habit_id)
+        if h and h.status != "Completed":
+            if not h.start:
+                h.start = today()
+            h.status, h.completed, h.updated = "Completed", today(), now()
+            self._commit()
+
+    def extend_habit(self, habit_id: str, more_days: int) -> bool:
+        """Add days to the habit's timeline; a completed habit goes back to being built.
+        Returns True if it is (still) completed afterwards."""
+        h = self.habit(habit_id)
+        if not h:
+            return False
+        more = _int(more_days, 0)
+        if more < 1:
+            raise ValueError("Add at least one day.")
+        h.days = self._habit_days(h.days + more)
+        if h.status == "Completed":
+            h.status, h.completed = "Active", ""
+        if h.status == "Active" and not h.start:
+            h.start = today()
+        done = self._habit_check_done(h)
+        h.updated = now()
+        self._commit()
+        return done
+
+    def delete_habit(self, habit_id: str):
+        self.habits = [h for h in self.habits if h.id != habit_id]
+        self._commit()

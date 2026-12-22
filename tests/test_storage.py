@@ -574,6 +574,162 @@ def test_checklist_steps_reorder_and_move_between_columns():
     assert s.move_task("nope", True, 0) is False
 
 
+class fake_today:
+    """with fake_today("2026-12-01"): ... makes storage think it's that day."""
+    def __init__(self, iso):
+        self.iso = iso
+
+    def set(self, iso):
+        self.iso = iso
+
+    def __enter__(self):
+        self.real = storage.today
+        storage.today = lambda: self.iso
+        return self
+
+    def __exit__(self, *exc):
+        storage.today = self.real
+
+
+def test_habit_days_tick_backfill_streak_and_complete():
+    s = fresh()
+    with fake_today("2026-12-01") as day:
+        h = s.add_habit("  Read Quran after Fajr ", days=5)
+        assert h.title == "Read Quran after Fajr" and h.status == "Active" and h.start == "2026-12-01"
+        assert s.habit_day(h) == 1 and s.habit_done(h) == 0 and s.habit_missed(h) == []
+        assert s.set_habit_day(h.id, "2026-12-01", True) is False
+        assert s.habit_done(h) == 1 and s.habit_streak(h) == 1
+        day.set("2026-12-04")                      # a new day: nothing ticked for today yet
+        assert "2026-12-04" not in h.done_days and s.habit_day(h) == 4
+        assert s.habit_missed(h) == ["2026-12-02", "2026-12-03"]
+        assert s.habit_streak(h) == 0
+        s.set_habit_day(h.id, "2026-12-03", True)  # a forgotten day, ticked later
+        assert s.habit_streak(h) == 1 and s.habit_missed(h) == ["2026-12-02"]
+        s.set_habit_day(h.id, "2026-12-04", True)
+        assert s.habit_streak(h) == 2 and s.habit_done(h) == 3
+        for bad in ("2026-11-30", "2026-12-05", "not a date"):   # before day 1, the future, junk
+            try:
+                s.set_habit_day(h.id, bad, True)
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        s.set_habit_day(h.id, "2026-12-04", False)               # untick
+        assert s.habit_done(h) == 2
+        s.set_habit_day(h.id, "2026-12-04", True)
+        s.set_habit_day(h.id, "2026-12-04", True)                # ticking twice counts once
+        assert s.habit_done(h) == 3
+        assert s.set_habit_day(h.id, "2026-12-02", False) is False
+        day.set("2026-12-05")
+        s.set_habit_day(h.id, "2026-12-05", True)
+        assert s.set_habit_day(h.id, "2026-12-02", True) is True    # 5 of 5 days: completed
+        assert h.status == "Completed" and h.completed == "2026-12-05"
+        assert s.set_habit_day(h.id, "2026-12-02", False) is False  # a completed habit isn't changed here
+        assert s.habit_done(h) == 5
+        r = Store(s.path)                                           # everything survives a restart
+        h2 = r.habit(h.id)
+        assert (h2.title, h2.days, h2.status, h2.start, h2.completed, h2.done_days) == \
+            (h.title, 5, "Completed", "2026-12-01", "2026-12-05", h.done_days)
+
+
+def test_habit_extend_plan_start_edit_delete():
+    s = fresh()
+    with fake_today("2026-12-01") as day:
+        h = s.add_habit("Walk 10k steps", days=2)
+        s.set_habit_day(h.id, "2026-12-01", True)
+        day.set("2026-12-02")
+        assert s.set_habit_day(h.id, "2026-12-02", True) is True
+        assert s.extend_habit(h.id, 3) is False                     # not satisfied: 3 more days
+        assert h.days == 5 and h.status == "Active" and h.completed == ""
+        assert s.habit_done(h) == 2                                 # ticked days are kept
+        for bad in (0, -2):
+            try:
+                s.extend_habit(h.id, bad)
+                raise AssertionError(bad)
+            except ValueError:
+                pass
+        # editing: rename, fewer days completes it, more days reopens it
+        assert s.update_habit(h.id, title="Walk 8k steps", days=2) is True
+        assert h.status == "Completed" and h.title == "Walk 8k steps"
+        assert s.update_habit(h.id, title="Walk 8k steps", days=2, notes="evening") is False
+        assert h.status == "Completed" and h.notes == "evening"     # same days: stays completed
+        assert s.update_habit(h.id, title="Walk 8k steps", days=10) is False and h.status == "Active"
+        try:
+            s.update_habit(h.id, title="  ", days=10)
+            raise AssertionError("empty title")
+        except ValueError:
+            pass
+        try:
+            s.update_habit(h.id, title="x", days=10, start="2026-12-09")
+            raise AssertionError("future start")
+        except ValueError:
+            pass
+        s.update_habit(h.id, title="Walk 8k steps", days=10, start="2026-11-28")   # started earlier
+        assert h.start == "2026-11-28" and s.habit_day(h) == 5
+        assert s.habit_missed(h) == ["2026-11-28", "2026-11-29", "2026-11-30"]
+        # a habit for the future
+        f = s.add_habit("Learn Arabic", days=40, planned=True)
+        assert f.status == "Planned" and f.start == "" and s.habit_done(f) == 0 and s.habit_day(f) == 0
+        assert s.set_habit_day(f.id, "2026-12-02", True) is False and f.done_days == set()  # not started
+        assert s.habit_count("Planned") == 1 and s.habits_by("Active") == [h]
+        day.set("2026-12-10")
+        s.start_habit(f.id)
+        assert f.status == "Active" and f.start == "2026-12-10" and s.habit_day(f) == 1
+        s.set_habit_day(f.id, "2026-12-10", True)
+        s.plan_habit(f.id)                                          # back to the future list
+        assert f.status == "Planned" and s.habit_done(f) == 0
+        day.set("2026-12-12")
+        s.start_habit(f.id)                                         # an earlier tick doesn't count again
+        assert s.habit_done(f) == 0 and s.habit_missed(f) == []
+        s.complete_habit(f.id)                                      # marked completed by hand
+        assert f.status == "Completed" and f.completed == "2026-12-12"
+        assert s.extend_habit(f.id, 7) is False and f.status == "Active" and f.days == 47
+        for bad_days in (0, storage.MAX_HABIT_DAYS + 1):
+            try:
+                s.add_habit("x", days=bad_days)
+                raise AssertionError(bad_days)
+            except ValueError:
+                pass
+        try:
+            s.add_habit("   ")
+            raise AssertionError("empty")
+        except ValueError:
+            pass
+        s.delete_habit(f.id)
+        assert s.habit(f.id) is None and [x.id for x in Store(s.path).habits] == [h.id]
+
+
+def test_habits_in_old_databases_and_tolerant_load():
+    s = fresh()
+    s.add_item("Book", "Old book", total=100)
+    con = sqlite3.connect(s.path)                       # a database from before habits existed
+    con.execute("DROP TABLE habits")
+    con.execute("DROP TABLE habit_days")
+    con.commit()
+    con.close()
+    r = Store(s.path)
+    assert r.habits == [] and [i.title for i in r.items] == ["Old book"]
+    r.add_habit("Sleep by 11", days=21)
+    assert {"habits", "habit_days"} <= tables(r.path)   # created on the next save
+    con = sqlite3.connect(r.path)                       # hand-edited / broken rows
+    con.execute("INSERT INTO habits VALUES ('x1', 5, '', 3, 'Active', '2026-12-01', '', '2026-12-01', '', '')")
+    con.execute("INSERT INTO habits VALUES ('x2', 6, 'Odd', -4, 'weird', '', '', 'bad', '', '')")
+    con.execute("INSERT INTO habit_days VALUES ('nobody', '2026-12-01')")
+    con.execute("INSERT INTO habit_days VALUES ('x2', 'not a date')")
+    con.commit()
+    con.close()
+    t = Store(r.path)
+    assert [h.title for h in t.habits] == ["Sleep by 11", "Odd"]
+    odd = t.habits[1]
+    assert odd.days == 1 and odd.status == "Active" and odd.start and odd.done_days == set()
+    assert storage.SCHEMA_VERSION == "3"
+    # the mirror carries habits too
+    m = tempfile.mkdtemp()
+    t.set_mirror(m)
+    assert filecmp.cmp(t.path, os.path.join(m, "tracker.db"), shallow=False)
+    assert [h.title for h in Store(os.path.join(tempfile.mkdtemp(), "data", "tracker.db"), m).habits] == \
+        ["Sleep by 11", "Odd"]
+
+
 if __name__ == "__main__":
     fns = [v for k, v in dict(globals()).items() if k.startswith("test_")]
     for fn in fns:

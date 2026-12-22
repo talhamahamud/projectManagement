@@ -1,23 +1,25 @@
-"""Personal Tracker - projects, books, courses, surahs and screen (TV / anime).
+"""Personal Tracker - projects, books, courses, surahs and screen (TV / anime), plus a habit tracker.
 Data is stored in the database data/tracker.db, with an optional identical copy in a folder of your
 choice (e.g. Google Drive). See storage.py."""
 from __future__ import annotations
 
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QPainter, QPainterPath,
+from PySide6.QtCore import QDate, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen,
                            QPixmap)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QCompleter, QDialog,
-                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QCompleter, QDateEdit,
+                               QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
                                QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-                               QSpinBox, QVBoxLayout, QWidget)
+                               QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
+import storage
 import surahs
-from storage import DB_NAME, TYPE_COLORS, Item, Store, Task, TrackType, db_summary, norm_color
+from storage import (DB_NAME, MAX_HABIT_DAYS, TYPE_COLORS, Habit, Item, Store, Task, TrackType,
+                     db_summary, norm_color)
 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 DATA_FILE = os.path.join(APP_DIR, "data", DB_NAME)
@@ -119,6 +121,29 @@ QListView#Popup::item {{ padding: 5px 8px; }}
 QListView#Popup::item:selected {{ background: #04395E; color: white; }}
 QToolTip {{ background: {SIDEBAR}; color: {TEXT}; border: 1px solid #454545; padding: 4px; }}
 #Toast {{ background: {ACCENT}; color: white; border-radius: 6px; padding: 10px 18px; }}
+
+QDateEdit {{ background: {INPUT}; border: 1px solid {LINE}; border-radius: 4px; padding: 6px 8px; }}
+QDateEdit:focus {{ border: 1px solid {FOCUS}; }}
+#HabitRow {{ background: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 6px; }}
+#HabitRow:hover {{ background: #2A2A2C; border-color: #45454A; }}
+#HabitTitle {{ font-size: 10.5pt; color: {TEXT_BRIGHT}; }}
+#HabitTitleDone {{ font-size: 10.5pt; color: {MUTED}; }}
+QLineEdit#AddHabit {{ background: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 6px;
+                      padding: 11px 14px; font-size: 10.5pt; }}
+QLineEdit#AddHabit:focus {{ border: 1px solid {FOCUS}; }}
+QPushButton#GroupHead {{ background: transparent; border: none; text-align: left; padding: 6px 4px;
+                         color: {TEXT}; font-weight: 600; }}
+QPushButton#GroupHead:hover {{ color: white; }}
+QPushButton#Link {{ background: transparent; border: none; padding: 0; color: #D7BA7D; font-size: 9pt; }}
+QPushButton#Link:hover {{ color: #F0D29A; text-decoration: underline; }}
+QPushButton#DayCell {{ background: {INPUT}; border: 1px solid {LINE}; border-radius: 6px; padding: 0;
+                       font-size: 8.5pt; color: {TEXT}; }}
+QPushButton#DayCell:hover {{ border-color: {FOCUS}; }}
+QPushButton#DayCell[state="done"] {{ background: rgba(137, 209, 133, 0.22); border-color: {GREEN};
+                                      color: #E4F7E2; }}
+QPushButton#DayCell[state="missed"] {{ border: 1px dashed #8A6D3B; color: #D7BA7D; }}
+QPushButton#DayCell[state="today"] {{ border: 1px solid {FOCUS}; color: white; }}
+QPushButton#DayCell[state="future"] {{ background: transparent; border: 1px solid #2E2E2E; color: #5A5A5A; }}
 """
 
 
@@ -1490,12 +1515,575 @@ class ItemCard(QFrame):
         m.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
 
 
+# ---------------------------------------------------------------- habits
+HABIT_COLOR = "#3794FF"
+HABIT_QUICK_DAYS = (7, 21, 30, 40, 66, 100)
+
+
+def day_label(iso: str) -> str:
+    d = date.fromisoformat(iso)
+    return f"{d:%a} {d.day} {d:%b}"
+
+
+def long_today() -> str:
+    d = date.fromisoformat(storage.today())
+    return f"{d:%A}, {d.day} {d:%B}"
+
+
+class CheckCircle(QPushButton):
+    """The round Microsoft To Do style tick box."""
+
+    def __init__(self, checked: bool = False, enabled: bool = True, tip: str = ""):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setEnabled(enabled)
+        self.setFixedSize(26, 26)
+        self.setAttribute(Qt.WA_Hover)
+        if enabled:
+            self.setCursor(Qt.PointingHandCursor)
+        if tip:
+            self.setToolTip(tip)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(3.5, 3.5, self.width() - 7, self.height() - 7)
+        check = QPainterPath()
+        check.moveTo(r.left() + r.width() * 0.27, r.top() + r.height() * 0.52)
+        check.lineTo(r.left() + r.width() * 0.44, r.top() + r.height() * 0.68)
+        check.lineTo(r.left() + r.width() * 0.74, r.top() + r.height() * 0.36)
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(GREEN))
+            p.drawEllipse(r)
+            p.setPen(QPen(QColor(BG), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(check)
+        else:
+            hover = self.underMouse() and self.isEnabled()
+            pen = QPen(QColor(TEXT if hover else "#8B8B8B"), 1.6)
+            if not self.isEnabled():          # not started yet (future habits)
+                pen = QPen(QColor("#5A5A5A"), 1.4, Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(r)
+            if hover:
+                p.setPen(QPen(QColor("#8B8B8B"), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+                p.drawPath(check)
+        p.end()
+
+
+def days_picker(spin: QSpinBox, parent_layout):
+    """Quick buttons (7, 21, 30 ...) that set a days spin box."""
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    for n in HABIT_QUICK_DAYS:
+        b = button(str(n), "Seg", lambda _=False, v=n: spin.setValue(v), f"{n} days")
+        b.setProperty("days", n)
+        row.addWidget(b)
+    row.addStretch()
+    parent_layout.addLayout(row)
+    return row
+
+
+class HabitDialog(QDialog):
+    """Add a habit (name, how many days, start now / later) or edit one."""
+
+    def __init__(self, win: "MainWindow", habit: Habit | None = None, planned: bool = False, title: str = ""):
+        super().__init__(win)
+        self.win, self.store, self.habit = win, win.store, habit
+        self.completed_now = False
+        self.result_habit: Habit | None = None
+        self.setWindowTitle("Edit habit" if habit else "New habit")
+        self.setMinimumWidth(460)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 20)
+        v.setSpacing(8)
+        head = label("Edit habit" if habit else "A habit I want to build", "PageTitle")
+        head.setStyleSheet("font-size: 15pt;")
+        v.addWidget(head)
+        v.addSpacing(6)
+
+        v.addWidget(label("Habit", "Small"))
+        self.title = QLineEdit(habit.title if habit else title)
+        self.title.setPlaceholderText("e.g. Read 10 pages, Walk 30 minutes, Pray Tahajjud")
+        v.addWidget(self.title)
+        v.addSpacing(4)
+
+        v.addWidget(label("How many days do you want to keep it up?", "Small"))
+        self.days = no_arrows(QSpinBox())
+        self.days.setRange(1, MAX_HABIT_DAYS)
+        self.days.setSuffix(" days")
+        self.days.setValue(habit.days if habit else 30)
+        self.days.setMaximumWidth(140)
+        v.addWidget(self.days)
+        days_picker(self.days, v)
+
+        self.when = None
+        self.start = None
+        if not habit:
+            v.addSpacing(4)
+            v.addWidget(label("When", "Small"))
+            self.when = segmented(("Start today", "Plan for later"),
+                                  "Plan for later" if planned else "Start today", v)
+        elif habit.status != "Planned":
+            v.addSpacing(4)
+            v.addWidget(label("Day 1 was", "Small"))
+            self.start = QDateEdit(QDate.fromString(habit.start, "yyyy-MM-dd"))
+            self.start.setDisplayFormat("ddd d MMM yyyy")
+            self.start.setCalendarPopup(True)
+            self.start.setMaximumDate(QDate.fromString(storage.today(), "yyyy-MM-dd"))
+            self.start.setMaximumWidth(200)
+            v.addWidget(self.start)
+
+        v.addSpacing(4)
+        v.addWidget(label("Note (optional)", "Small"))
+        self.notes = QLineEdit(habit.notes if habit else "")
+        self.notes.setPlaceholderText("e.g. after Fajr, before bed")
+        v.addWidget(self.notes)
+
+        self.error = label("", None, wrap=True)
+        self.error.setStyleSheet(f"color: {RED};")
+        self.error.hide()
+        v.addWidget(self.error)
+        v.addSpacing(10)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("Cancel", None, self.reject))
+        self.ok = button("Save" if habit else "Add habit", "Primary", lambda: self._save())
+        self.ok.setDefault(True)
+        row.addWidget(self.ok)
+        v.addLayout(row)
+        self.title.setFocus()
+
+    def _save(self):
+        try:
+            if self.habit:
+                start = self.start.date().toString("yyyy-MM-dd") if self.start else None
+                self.completed_now = self.store.update_habit(
+                    self.habit.id, title=self.title.text(), days=self.days.value(),
+                    notes=self.notes.text(), start=start)
+                self.result_habit = self.habit
+            else:
+                self.result_habit = self.store.add_habit(
+                    self.title.text(), self.days.value(),
+                    planned=checked_text(self.when) == "Plan for later", notes=self.notes.text())
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            self.error.show()
+            return
+        self.accept()
+
+
+class ExtendDialog(QDialog):
+    """Not satisfied yet: add more days to a habit's timeline."""
+
+    def __init__(self, win: "MainWindow", habit: Habit):
+        super().__init__(win)
+        self.store, self.habit = win.store, habit
+        self.setWindowTitle("Extend habit")
+        self.setMinimumWidth(420)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 20)
+        v.setSpacing(8)
+        head = label(f"Extend “{habit.title}”", "PageTitle", wrap=True)
+        head.setStyleSheet("font-size: 14pt;")
+        v.addWidget(head)
+        done = self.store.habit_done(habit)
+        v.addWidget(label(f"{done} of {plural(habit.days, 'day')} done so far. "
+                          "Add more days to keep building it.", "Sub", wrap=True))
+        v.addSpacing(6)
+        v.addWidget(label("Add more days", "Small"))
+        self.more = no_arrows(QSpinBox())
+        self.more.setRange(1, max(1, MAX_HABIT_DAYS - habit.days))
+        self.more.setSuffix(" days")
+        self.more.setValue(min(7, self.more.maximum()))
+        self.more.setMaximumWidth(140)
+        v.addWidget(self.more)
+        days_picker(self.more, v)
+        self.total = label("", "Small")
+        v.addWidget(self.total)
+        self.more.valueChanged.connect(self._show_total)
+        self._show_total()
+        v.addSpacing(10)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button("Cancel", None, self.reject))
+        ok = button("Extend", "Primary", lambda: self._save())
+        ok.setDefault(True)
+        row.addWidget(ok)
+        v.addLayout(row)
+        fit_height(self)
+
+    def _show_total(self):
+        self.total.setText(f"New timeline: {plural(self.habit.days + self.more.value(), 'day')}")
+
+    def _save(self):
+        self.store.extend_habit(self.habit.id, self.more.value())
+        self.accept()
+
+
+class HabitDaysDialog(QDialog):
+    """Every day of a habit as a square: click one to tick or untick it (also days you forgot)."""
+    completed = Signal(str)
+    COLS = 7
+
+    def __init__(self, win: "MainWindow", habit: Habit):
+        super().__init__(win)
+        self.win, self.store, self.habit = win, win.store, habit
+        self.setWindowTitle(habit.title)
+        self.setMinimumWidth(500)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 20, 24, 18)
+        v.setSpacing(8)
+        self.head = label(habit.title, "PageTitle", wrap=True)
+        self.head.setStyleSheet("font-size: 14pt;")
+        v.addWidget(self.head)
+        self.bar = ProgressBar(HABIT_COLOR, 0, clickable=False)
+        v.addWidget(self.bar)
+        self.summary = label("", "Sub", wrap=True)
+        v.addWidget(self.summary)
+        v.addSpacing(4)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.grid = QGridLayout(inner)
+        self.grid.setContentsMargins(0, 0, 6, 0)
+        self.grid.setSpacing(6)
+        self.scroll.setWidget(inner)
+        v.addWidget(self.scroll, 1)
+        self.hint = label("", "Small", wrap=True)
+        v.addWidget(self.hint)
+        row = QHBoxLayout()
+        self.extend_btn = button("Extend timeline…", None, lambda: self._extend(),
+                                 "Add more days to this habit")
+        row.addWidget(self.extend_btn)
+        row.addStretch()
+        close = button("Close", "Primary", self.accept)
+        close.setDefault(True)
+        row.addWidget(close)
+        v.addLayout(row)
+        self.cells: dict[str, QPushButton] = {}
+        self.build()
+
+    def day_count(self) -> int:
+        h, st = self.habit, self.store
+        last = max([(date.fromisoformat(d) - date.fromisoformat(h.start)).days + 1
+                    for d in h.done_days if d >= h.start] + [0]) if h.start else 0
+        n = max(h.days, last)
+        if h.status == "Active":
+            n = max(n, st.habit_day(h))
+        return n
+
+    def build(self):
+        while self.grid.count():
+            w = self.grid.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        self.cells = {}
+        h = self.habit
+        for n in range(1, self.day_count() + 1):
+            iso = self.store.habit_date(h, n)
+            d = date.fromisoformat(iso)
+            cell = QPushButton(f"{n}\n{d.day} {d:%b}")
+            cell.setObjectName("DayCell")
+            cell.setFixedSize(58, 48)
+            cell.setProperty("iso", iso)
+            cell.clicked.connect(lambda _=False, x=iso: self.toggle(x))
+            self.grid.addWidget(cell, (n - 1) // self.COLS, (n - 1) % self.COLS)
+            cell.show()
+            self.cells[iso] = cell
+        self.update_view()
+        rows = (self.day_count() + self.COLS - 1) // self.COLS
+        self.scroll.setMinimumHeight(min(rows, 6) * 54)
+
+    def update_view(self):
+        h, st = self.habit, self.store
+        t = storage.today()
+        active = h.status == "Active"
+        for iso, cell in self.cells.items():
+            if iso in h.done_days:
+                state = "done"
+            elif iso > t:
+                state = "future"
+            elif iso == t:
+                state = "today"
+            else:
+                state = "missed" if active else ""
+            cell.setProperty("state", state)
+            cell.setEnabled(active and iso <= t)
+            cell.setCursor(Qt.PointingHandCursor if cell.isEnabled() else Qt.ArrowCursor)
+            n = (date.fromisoformat(iso) - date.fromisoformat(h.start)).days + 1
+            word = {"done": "done", "future": "coming up", "today": "today, not ticked yet",
+                    "missed": "missed: click to tick it"}.get(state, "not ticked")
+            cell.setToolTip(f"Day {n} · {day_label(iso)} · {word}")
+            cell.style().unpolish(cell)
+            cell.style().polish(cell)
+        done = st.habit_done(h)
+        self.bar.color = QColor(GREEN if h.status == "Completed" else HABIT_COLOR)
+        self.bar.set_value(done / h.days if h.days else 0)
+        parts = [f"{done} of {plural(h.days, 'day')} done"]
+        if active:
+            parts.insert(0, f"Day {st.habit_day(h)}")
+            streak = st.habit_streak(h)
+            if streak:
+                parts.append(f"{streak}-day streak")
+            missed = len(st.habit_missed(h))
+            if missed:
+                parts.append(f"{plural(missed, 'missed day')}")
+        elif h.status == "Completed":
+            parts.append(f"completed {nice_date(h.completed)}")
+        self.summary.setText("  ·  ".join(parts))
+        self.hint.setText("Click a day to tick or untick it, including days you forgot."
+                          if active else "This habit is completed. Not satisfied? Extend the timeline "
+                                         "to keep building it.")
+        self.extend_btn.setText("Extend timeline…")
+
+    def toggle(self, iso: str):
+        h = self.habit
+        if h.status != "Active":
+            return
+        if self.store.set_habit_day(h.id, iso, iso not in h.done_days):
+            self.completed.emit(h.title)
+        self.update_view()
+
+    def _extend(self):
+        if ExtendDialog(self.win, self.habit).exec():
+            self.build()
+
+
+class HabitRow(QFrame):
+    def __init__(self, win: "MainWindow", h: Habit):
+        super().__init__()
+        self.win, self.h = win, h
+        st = win.store
+        self.setObjectName("HabitRow")
+        self.setAttribute(Qt.WA_Hover)
+        if h.status != "Planned":
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip("Click to see every day")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 10, 12, 10)
+        row.setSpacing(12)
+        t = storage.today()
+        done_today = t in h.done_days
+        if h.status == "Active":
+            self.check = CheckCircle(done_today, tip="Untick today" if done_today else "Done today")
+            self.check.clicked.connect(lambda: win.toggle_habit_today(h.id))
+        else:
+            self.check = CheckCircle(h.status == "Completed", enabled=False)
+        row.addWidget(self.check, 0, Qt.AlignVCenter)
+
+        text = QVBoxLayout()
+        text.setSpacing(1)
+        title = label(h.title, "HabitTitleDone" if (h.status == "Active" and done_today) else "HabitTitle")
+        if h.status == "Active" and done_today:
+            f = title.font()
+            f.setStrikeOut(True)
+            title.setFont(f)
+        text.addWidget(title)
+        meta = QHBoxLayout()
+        meta.setSpacing(6)
+        done = st.habit_done(h)
+        if h.status == "Active":
+            day = st.habit_day(h)
+            parts = [f"Day {day} of {h.days}" if day <= h.days else f"Day {day}",
+                     f"{done} / {plural(h.days, 'day')} done"]
+            streak = st.habit_streak(h)
+            if streak > 1:
+                parts.append(f"{streak}-day streak")
+        elif h.status == "Planned":
+            parts = [plural(h.days, "day"), f"added {nice_date(h.created)}"]
+        else:
+            parts = [f"{done} / {plural(h.days, 'day')} done", f"completed {nice_date(h.completed)}"]
+        if h.notes:
+            parts.append(h.notes)
+        meta.addWidget(label("  ·  ".join(parts), "Small"))
+        self.missed_btn = None
+        missed = len(st.habit_missed(h))
+        if missed:
+            self.missed_btn = button(f"·  {plural(missed, 'missed day')}, tick them", "Link",
+                                     lambda: win.open_habit_days(h.id), "Tick days you forgot")
+            meta.addWidget(self.missed_btn)
+        meta.addStretch()
+        text.addLayout(meta)
+        row.addLayout(text, 1)
+
+        if h.status != "Planned":
+            bar = ProgressBar(GREEN if h.status == "Completed" else HABIT_COLOR,
+                              done / h.days if h.days else 0, clickable=False, thickness=5)
+            bar.setFixedWidth(90)
+            row.addWidget(bar, 0, Qt.AlignVCenter)
+            pct = label(f"{min(100, int(done * 100 / h.days))}%", "Small")
+            pct.setMinimumWidth(34)
+            pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row.addWidget(pct)
+        if h.status == "Planned":
+            row.addWidget(button("Start", None, lambda: win.start_habit(h.id), "Start building it today"))
+        elif h.status == "Completed":
+            row.addWidget(button("Extend…", None, lambda: win.extend_habit(h.id),
+                                 "Not satisfied? Add more days"))
+        more = button("⋯", "Ghost", tip="More")
+        more.setFixedWidth(34)
+        more.setStyleSheet("QPushButton { font-size: 13pt; padding: 0 0 4px 0; }")
+        more.clicked.connect(lambda: self._menu(more))
+        row.addWidget(more)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.h.status != "Planned" and self.rect().contains(e.position().toPoint()):
+            self.win.open_habit_days(self.h.id)
+
+    def _menu(self, anchor: QWidget):
+        w, h = self.win, self.h
+        m = QMenu(self)
+        if h.status != "Planned":
+            m.addAction("Open days…", lambda: w.open_habit_days(h.id))
+        m.addAction("Edit…", lambda: w.edit_habit(h.id))
+        m.addSeparator()
+        if h.status == "Active":
+            m.addAction("Extend timeline…", lambda: w.extend_habit(h.id))
+            m.addAction("Mark as completed", lambda: w.complete_habit(h.id))
+            m.addAction("Move to Future habits", lambda: w.plan_habit(h.id))
+        elif h.status == "Planned":
+            m.addAction("Start today", lambda: w.start_habit(h.id))
+        else:
+            m.addAction("Extend timeline…", lambda: w.extend_habit(h.id))
+        m.addSeparator()
+        m.addAction("Delete", lambda: w.delete_habit(h.id))
+        m.exec(anchor.mapToGlobal(QPoint(0, anchor.height())))
+
+
+class HabitsView(QWidget):
+    """The habit pages: a centred, Microsoft To Do style list."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.win = win
+        self.page = "H_Active"
+        self.done_open = True
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        center = QHBoxLayout(inner)
+        center.setContentsMargins(0, 4, 8, 12)
+        center.addStretch(1)
+        self.column = QWidget()
+        self.column.setMaximumWidth(720)
+        self.column.setMinimumWidth(420)
+        self.column.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        col = QVBoxLayout(self.column)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(6)
+        self.add_box = QLineEdit()
+        self.add_box.setObjectName("AddHabit")
+        self.add_box.returnPressed.connect(self._add_from_box)
+        col.addWidget(self.add_box)
+        col.addSpacing(6)
+        self.list = QVBoxLayout()
+        self.list.setSpacing(6)
+        col.addLayout(self.list)
+        col.addStretch()
+        center.addWidget(self.column, 30)
+        center.addStretch(1)
+        self.scroll.setWidget(inner)
+        outer.addWidget(self.scroll)
+        self.rows: list[HabitRow] = []
+        self.done_head: QPushButton | None = None
+
+    def _add_from_box(self):
+        text = self.add_box.text().strip()
+        if text and self.win.add_habit(text):
+            self.add_box.clear()
+
+    def _toggle_done_group(self):
+        self.done_open = not self.done_open
+        self.refresh()
+
+    def refresh(self, page: str | None = None):
+        if page:
+            self.page = page
+        st = self.win.store
+        sb = self.scroll.verticalScrollBar()
+        keep = sb.value()
+        fw = QApplication.focusWidget()
+        if fw is not None and self.scroll.isAncestorOf(fw) and fw is not self.add_box:
+            self.scroll.setFocus(Qt.OtherFocusReason)
+        while self.list.count():
+            w = self.list.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
+        self.rows, self.done_head = [], None
+        status = self.page[2:]
+        self.add_box.setVisible(status != "Completed")
+        self.add_box.setPlaceholderText("+   Add a habit you want to build" if status == "Active"
+                                        else "+   Add a habit to build later")
+        habits = st.habits_by(status)
+        widgets: list[QWidget] = []
+        if status == "Active":
+            t = storage.today()
+            todo = [h for h in habits if t not in h.done_days]
+            done = [h for h in habits if t in h.done_days]
+            widgets += [self._row(h) for h in todo]
+            if done:
+                self.done_head = button(f"{'▾' if self.done_open else '▸'}   Done today   {len(done)}",
+                                        "GroupHead", lambda: self._toggle_done_group())
+                if todo:
+                    widgets.append(self._spacer(8))
+                widgets.append(self.done_head)
+                if self.done_open:
+                    widgets += [self._row(h) for h in done]
+        else:
+            widgets += [self._row(h) for h in habits]
+        if not habits:
+            msg = {"Active": "No habits yet.\nType one above and press Enter, or click “+ New habit”.",
+                   "Planned": "No future habits yet.\nAdd one above to start it later.",
+                   "Completed": "No completed habits yet. Keep going, one day at a time!"}[status]
+            empty = label(msg, "Sub")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setContentsMargins(0, 50, 0, 0)
+            widgets.append(empty)
+        for w in widgets:
+            self.list.addWidget(w)
+            w.show()
+        self.list.activate()
+        inner = self.scroll.widget()
+        vw = self.scroll.viewport().width()
+        need = max(inner.minimumSizeHint().height(), inner.heightForWidth(vw))
+        inner.setMinimumHeight(need)
+        inner.resize(vw, max(self.scroll.viewport().height(), need))
+        sb.setValue(min(keep, sb.maximum()))
+
+    def _row(self, h: Habit) -> HabitRow:
+        r = HabitRow(self.win, h)
+        self.rows.append(r)
+        return r
+
+    @staticmethod
+    def _spacer(hgt: int) -> QWidget:
+        w = QWidget()
+        w.setFixedHeight(hgt)
+        return w
+
+
 # ---------------------------------------------------------------- main window
 PAGES = (("Active", "In progress"), ("Planned", "Planned"), ("Completed", "Completed"))
 SUBTITLES = {
     "Active": "Update daily. Click a progress bar to update it.",
     "Planned": "Future books, courses and projects.",
     "Completed": "Everything you've finished.",
+}
+HABIT_PAGES = (("H_Active", "Habit I Want To Build"), ("H_Planned", "Future habits"),
+               ("H_Completed", "Completed habits"))
+HABIT_SUBTITLES = {
+    "H_Planned": "Habits you want to start building later.",
+    "H_Completed": "Habits you've built. Not satisfied with one? Extend its timeline.",
 }
 
 
@@ -1540,6 +2128,15 @@ class MainWindow(QMainWindow):
             self.nav_group.addButton(b)
             self.nav[key] = b
             s.addWidget(b)
+        s.addSpacing(18)
+        s.addWidget(label("  HABITS", "SideHead"))
+        s.addSpacing(4)
+        for key, name in HABIT_PAGES:
+            b = button(name, "Nav", lambda _=False, k=key: self.show_page(k))
+            b.setCheckable(True)
+            self.nav_group.addButton(b)
+            self.nav[key] = b
+            s.addWidget(b)
         s.addStretch()
         self.settings_btn = button("Settings", "Nav", self.open_settings,
                                    "Backup folder (Google Drive), open at Windows start, data folder")
@@ -1566,9 +2163,21 @@ class MainWindow(QMainWindow):
         titles.addWidget(self.page_title)
         titles.addWidget(self.page_sub)
         header.addLayout(titles, 1)
-        self.add_btn = button("+  New", "Primary", self.add_item, "Add a project, book, course, surah or show (Ctrl+N)")
+        self.add_btn = button("+  New", "Primary", lambda: self.add_item(),
+                              "Add a project, book, course, surah or show (Ctrl+N)")
         header.addWidget(self.add_btn, 0, Qt.AlignTop)
         c.addLayout(header)
+
+        # library pages (items) and habit pages share the header; the rest is swapped
+        self.stack = QStackedWidget()
+        library = QWidget()
+        lib = QVBoxLayout(library)
+        lib.setContentsMargins(0, 0, 0, 0)
+        lib.setSpacing(14)
+        self.stack.addWidget(library)
+        self.habits_view = HabitsView(self)
+        self.stack.addWidget(self.habits_view)
+        c.addWidget(self.stack, 1)
 
         self.tiles_row = QHBoxLayout()
         self.tiles_row.setSpacing(12)
@@ -1586,7 +2195,7 @@ class MainWindow(QMainWindow):
             tv.addWidget(cap_lbl)
             self.tiles[key] = (val, cap_lbl)
             self.tiles_row.addWidget(tile)
-        c.addLayout(self.tiles_row)
+        lib.addLayout(self.tiles_row)
 
         frow = QHBoxLayout()
         frow.setSpacing(6)
@@ -1601,7 +2210,7 @@ class MainWindow(QMainWindow):
         frow.addStretch()
         self.count_lbl = label("", "Small")
         frow.addWidget(self.count_lbl)
-        c.addLayout(frow)
+        lib.addLayout(frow)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1612,7 +2221,7 @@ class MainWindow(QMainWindow):
         self.list.setSpacing(10)
         self.list.addStretch()
         self.scroll.setWidget(inner)
-        c.addWidget(self.scroll, 1)
+        lib.addWidget(self.scroll, 1)
         h.addWidget(content, 1)
 
         self.toast = QLabel(content)
@@ -1624,13 +2233,18 @@ class MainWindow(QMainWindow):
 
         new_act = QAction(self)
         new_act.setShortcut("Ctrl+N")
-        new_act.triggered.connect(self.add_item)
+        new_act.triggered.connect(lambda: self.add_item())
         self.addAction(new_act)
 
         # retry saving / updating the backup copy (e.g. Google Drive not ready yet at sign-in)
         self.retry = QTimer(self)
         self.retry.timeout.connect(self._retry_save)
         self.retry.start(3000)
+        # a new day: habits start unticked again
+        self.day = storage.today()
+        self.day_timer = QTimer(self)
+        self.day_timer.timeout.connect(self._check_new_day)
+        self.day_timer.start(30000)
 
         self.show_page("Active")
         if store.load_warning:
@@ -1639,11 +2253,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(200, lambda: QMessageBox.information(self, "Database", store.load_note))
 
     # ------------------------------------------------------------ rendering
+    def is_habit_page(self) -> bool:
+        return self.page.startswith("H_")
+
     def show_page(self, key: str):
         self.page = key
         self.nav[key].setChecked(True)
         self.refresh()
         self.scroll.verticalScrollBar().setValue(0)
+        self.habits_view.scroll.verticalScrollBar().setValue(0)
+
+    def _check_new_day(self):
+        if storage.today() != self.day:
+            self.day = storage.today()
+            self.refresh()
 
     def set_filter(self, f: str):
         """f: "All", or a track type's key or name."""
@@ -1659,6 +2282,13 @@ class MainWindow(QMainWindow):
         st = self.store
         for key, name in PAGES:
             self.nav[key].setText(f"{name}   {st.count(key)}" if st.count(key) else name)
+        for key, name in HABIT_PAGES:
+            n = st.habit_count(key[2:])
+            self.nav[key].setText(f"{name}   {n}" if n else name)
+        if self.is_habit_page():
+            self._refresh_habits()
+            return
+        self.stack.setCurrentIndex(0)
         title = dict(PAGES)[self.page]
         self.page_title.setText(title)
         self.page_sub.setText(SUBTITLES[self.page])
@@ -1713,6 +2343,23 @@ class MainWindow(QMainWindow):
         inner.setMinimumHeight(need)   # the scroll area always honours an explicit minimum
         inner.resize(vw, max(self.scroll.viewport().height(), need))
         sb.setValue(min(keep, sb.maximum()))
+
+    def _refresh_habits(self):
+        st = self.store
+        self.stack.setCurrentIndex(1)
+        self.page_title.setText(dict(HABIT_PAGES)[self.page])
+        if self.page == "H_Active":
+            active = st.habits_by("Active")
+            t = storage.today()
+            done = sum(1 for h in active if t in h.done_days)
+            self.page_sub.setText(f"{long_today()}  ·  {done} of {len(active)} done today" if active
+                                  else f"{long_today()}  ·  Build a habit one day at a time.")
+        else:
+            self.page_sub.setText(HABIT_SUBTITLES[self.page])
+        self.add_btn.setText("+  Plan habit" if self.page == "H_Planned" else "+  New habit")
+        self.add_btn.setVisible(True)
+        self.habits_view.refresh(self.page)
+        self._update_status()
 
     def _build_filters(self):
         used = {i.type for i in self.store.items}
@@ -1777,6 +2424,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ actions
     def add_item(self):
+        if self.is_habit_page():
+            self.add_habit()
+            return
         d = ItemDialog(self, self.store, status="Planned" if self.page == "Planned" else "Active")
         if d.exec():
             it = d.item
@@ -1860,6 +2510,92 @@ class MainWindow(QMainWindow):
                                  QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if r == QMessageBox.Yes:
             self.store.delete_item(item_id)
+            self.refresh()
+
+    # ------------------------------------------------------------ habit actions
+    def _habit_done(self, title: str):
+        self.show_toast(f"🎉  “{title}”: habit built! Moved to Completed habits.")
+
+    def add_habit(self, title: str = "") -> bool:
+        d = HabitDialog(self, planned=self.page == "H_Planned", title=title)
+        if not d.exec():
+            return False
+        h = d.result_habit
+        if h.status == "Planned" and self.page != "H_Planned":
+            self.show_toast("Added to Future habits")
+        elif h.status == "Active" and self.page != "H_Active":
+            self.show_toast("Added to Habit I Want To Build")
+        self.refresh()
+        return True
+
+    def edit_habit(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h:
+            return
+        before = h.status
+        d = HabitDialog(self, h)
+        if d.exec():
+            if d.completed_now:
+                self._habit_done(h.title)
+            elif before == "Completed" and h.status == "Active":
+                self.show_toast("Moved back to Habit I Want To Build")
+            self.refresh()
+
+    def toggle_habit_today(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h or h.status != "Active":
+            return
+        t = storage.today()
+        if self.store.set_habit_day(habit_id, t, t not in h.done_days):
+            self._habit_done(h.title)
+        self.refresh()
+
+    def open_habit_days(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h or h.status == "Planned":
+            return
+        d = HabitDaysDialog(self, h)
+        d.completed.connect(self._habit_done)
+        d.exec()
+        self.refresh()
+
+    def extend_habit(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h:
+            return
+        was = h.status
+        if ExtendDialog(self, h).exec():
+            self.show_toast(f"Extended to {plural(h.days, 'day')}"
+                            + ("  ·  back in Habit I Want To Build" if was == "Completed" else ""))
+            self.refresh()
+
+    def start_habit(self, habit_id: str):
+        self.store.start_habit(habit_id)
+        self.show_toast("Started today. Moved to Habit I Want To Build")
+        self.refresh()
+
+    def plan_habit(self, habit_id: str):
+        self.store.plan_habit(habit_id)
+        self.show_toast("Moved to Future habits")
+        self.refresh()
+
+    def complete_habit(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h:
+            return
+        self.store.complete_habit(habit_id)
+        self._habit_done(h.title)
+        self.refresh()
+
+    def delete_habit(self, habit_id: str):
+        h = self.store.habit(habit_id)
+        if not h:
+            return
+        r = QMessageBox.question(self, "Delete habit",
+                                 f"Delete the habit “{h.title}” and all its ticked days?",
+                                 QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if r == QMessageBox.Yes:
+            self.store.delete_habit(habit_id)
             self.refresh()
 
     def closeEvent(self, e):

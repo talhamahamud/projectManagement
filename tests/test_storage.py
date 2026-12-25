@@ -4,6 +4,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from openpyxl import Workbook  # noqa: E402  (only to build old-style Excel files for the import test)
@@ -39,7 +40,16 @@ def test_book_progress_logs_and_completes():
     assert s.set_progress(b.id, 90) is False
     assert b.current == 90 and b.percent == 30
     assert [e.change for e in s.log] == [40, 50]
-    assert s.stats()["pages_today"] == 90 and s.stats()["pages_week"] == 90
+    assert s.stats()["pages_today"] == 90 and s.stats()["pages_week"] == 90 and s.stats()["pages_year"] == 90
+    last_year = f"{date.today().year - 1}-12-31 21:00:00"           # last year's reading isn't counted
+    s.log.append(storage.LogEntry(last_year, b.id, b.title, "Book", 0, 500, 500, "pages"))
+    assert s.stats()["pages_year"] == 90 and s.stats()["days_read_year"] == 1    # two updates, one day
+    s.log.pop()
+    earlier = f"{date.today().year}-01-01 08:00:00"
+    if earlier[:10] != date.today().isoformat():
+        s.log.append(storage.LogEntry(earlier, b.id, b.title, "Book", 0, 7, 7, "pages"))
+        assert s.stats()["days_read_year"] == 2 and s.stats()["pages_year"] == 97
+        s.log.pop()
     assert s.set_progress(b.id, 999) is True        # clamps to total and completes
     assert b.current == 300 and b.status == "Completed" and b.completed
     assert s.stats()["completed_year"] == 1

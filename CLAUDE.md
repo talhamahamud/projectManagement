@@ -33,7 +33,7 @@ Shipped as a single `Tracker.exe` that starts automatically at Windows sign-in.
   Settings window behind the gear button at the bottom of the sidebar.
 - **Habit tracker**: a sidebar section **HABITS** under LIBRARY with three pages: **Habit I Want To Build**
   (the owner's exact title; today's checklist), **Future habits** (to build later) and **Completed habits**.
-  Microsoft To Do style: a centred column (max 720 px) with an "Add a habit" box, round tick circles, and a
+  Microsoft To Do style: a centred column (max 720 px; habits are added with "+ New habit" only), round tick circles, and a
   collapsible "Done today" group. Each habit has a number of days; progress = days ticked / days.
   Every new day starts unticked. Forgotten days can be ticked later (the days window). A completed habit can be
   **extended** ("Extend…") when the owner isn't satisfied, which puts it back in Habit I Want To Build.
@@ -105,7 +105,7 @@ Rules implemented in `Store`:
   a limit. `_unique_colors()` runs on every load: invalid or duplicate colours are replaced and saved. Switching a type to % rescales its items to
   x/100. On load an unknown stored type (e.g. a hand-edited row) becomes a new type named after it, so nothing is lost.
 - Special behaviour still keyed to built-in keys: `Surah` (surah list in the title box), `Screen` ("Episode X of Y",
-  "+1 episode"), `Book` (the "Pages read this week" tile counts Book log rows that aren't checklist-driven).
+  "+1 episode"), `Book` (the "Pages read in <year>" tile counts Book log rows that aren't checklist-driven).
 - `Store._total()` validates per type: percent types (like Project) are always 100, others at least 1.
 - Percent types' `total` is always 100. `current` is clamped to `0..total`. `percent` rounds **down**, so 99.6% shows 99%, never 100% before the item is done.
 - Reaching `total` sets status to Completed with today's date (`_apply_progress` returns `True`; the UI then shows a toast).
@@ -154,7 +154,7 @@ Rules implemented in `Store`:
 - `MainWindow`:
   - Sidebar: In progress / Planned / Completed with counts; at the bottom a **Settings** button with a gear icon
     (`gear_icon()`, drawn with QPainter) and the save status ("All changes saved" / "Backup copy up to date" / warnings).
-  - Content: title, "+ New" (Ctrl+N), 3 stat tiles (in progress, pages this week · today, completed this year),
+  - Content: title, "+ New" (Ctrl+N), 3 stat tiles (in progress, pages read this year · today · days read this year (`days_read_year`), completed this year),
     filter (All/Projects/Books/Courses/Surahs/Screen), list of `ItemCard`s.
   - `refresh()` rebuilds the whole list. Call it after any store change.
 - `ItemCard`:
@@ -195,7 +195,7 @@ Rules implemented in `Store`:
   - `MainWindow.stack` (`QStackedWidget`): index 0 is the library (tiles, filters, card list), index 1 is
     `HabitsView`. `refresh()` routes to `_refresh_habits()` on habit pages (`is_habit_page()`).
     "+ New" / Ctrl+N add a habit there.
-  - `HabitsView`: the centred column, `add_box` (Enter opens `HabitDialog` with the name filled in), `rows`,
+  - `HabitsView`: the centred column (no add box: the owner asked to keep only "+ New habit"), `rows`,
     and `done_head` (the collapsible "Done today" button). It keeps the scroll position the same way as
     `refresh()`.
   - `HabitRow`: a `CheckCircle` (a painted round tick: green when done, dashed when not started), title (struck
@@ -313,3 +313,6 @@ Google Drive for desktop is installed: drive `G:`, folder `G:\My Drive`. There's
   UI habit tests (screenshots 18–23) and 4 habit scroll checks. Rebuilt the exe.
   The owner's data was unchanged (17 items, 73 steps, 75 history entries, 6 types, 0 habits); backup:
   `...\tracker_before_habits_2026-12-23.db`.
+- 2026-12-23: the middle tile shows pages read this year (was this week) and today.
+- 2026-12-25: removed the "Add a habit" box (only "+ New habit" now); the pages tile also shows how many days this
+  year had pages read ("read on N days"). Rebuilt the exe.

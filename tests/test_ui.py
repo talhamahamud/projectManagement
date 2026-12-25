@@ -81,6 +81,9 @@ def do_update(d):
     shot(d, "03_update_dialog"); d._accept()
 when_modal(do_update); win.update_progress(book.id)
 assert book.current == 80 and store.stats()["pages_today"] == 32
+win.show_page("Active")
+assert win.tiles["pages_year"][0].text() == "32" and \
+    win.tiles["pages_year"][1].text() == f"Pages read in {store.stats()['year']}  ·  32 today  ·  read on 1 day"
 
 # finishing via update completes + moves
 course = next(i for i in store.items if i.type == "Course")
@@ -530,22 +533,22 @@ def hrow(title): return next(r for r in hrows() if r.h.title == title)
 win.nav["H_Active"].click(); app.processEvents()
 assert win.page == "H_Active" and win.stack.currentIndex() == 1
 assert win.page_title.text() == "Habit I Want To Build" and "Build a habit" in win.page_sub.text()
-assert win.add_btn.text() == "+  New habit" and win.habits_view.add_box.isVisible()
+assert win.add_btn.text() == "+  New habit" and not win.habits_view.findChildren(M.QLineEdit)   # no add box
 
-# type a habit in the To Do style box, press Enter, pick the days in the dialog
+# "+ New habit": name, pick the days in the dialog
 def fill_habit(d):
-    assert isinstance(d, M.HabitDialog) and d.title.text() == "Read Quran after Fajr"
+    assert isinstance(d, M.HabitDialog) and d.title.text() == ""
+    d.title.setText("Read Quran after Fajr")
     assert M.checked_text(d.when) == "Start today"
     [b for b in d.findChildren(M.QPushButton) if b.property("days") == 21][0].click()
     assert d.days.value() == 21
     d.notes.setText("after Fajr")
     shot(d, "18_add_habit"); d.ok.click()
 when_modal(fill_habit)
-win.habits_view.add_box.setText("Read Quran after Fajr")
-win.habits_view.add_box.returnPressed.emit(); app.processEvents()
+win.add_btn.click(); app.processEvents()
 quran = store.habits[0]
 assert (quran.days, quran.status, quran.start, quran.notes) == (21, "Active", REAL_TODAY(), "after Fajr")
-assert win.habits_view.add_box.text() == "" and [r.h.title for r in hrows()] == ["Read Quran after Fajr"]
+assert [r.h.title for r in hrows()] == ["Read Quran after Fajr"]
 assert win.nav["H_Active"].text().endswith("1")
 
 # validation: no name keeps the dialog open
@@ -593,7 +596,7 @@ assert [r.h.title for r in hrows()] == ["Read Quran after Fajr"]
 
 # completed: not satisfied -> Extend
 win.nav["H_Completed"].click(); app.processEvents()
-assert win.page_title.text() == "Completed habits" and not win.habits_view.add_box.isVisible()
+assert win.page_title.text() == "Completed habits"
 assert [r.h.title for r in hrows()] == ["Walk 30 minutes"]
 d = M.HabitDaysDialog(win, walk)                                   # read-only once completed
 assert not any(c.isEnabled() for c in d.cells.values()) and "Extend" in d.hint.text(); d.close()

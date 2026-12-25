@@ -128,9 +128,6 @@ QDateEdit:focus {{ border: 1px solid {FOCUS}; }}
 #HabitRow:hover {{ background: #2A2A2C; border-color: #45454A; }}
 #HabitTitle {{ font-size: 10.5pt; color: {TEXT_BRIGHT}; }}
 #HabitTitleDone {{ font-size: 10.5pt; color: {MUTED}; }}
-QLineEdit#AddHabit {{ background: {CARD}; border: 1px solid {CARD_BORDER}; border-radius: 6px;
-                      padding: 11px 14px; font-size: 10.5pt; }}
-QLineEdit#AddHabit:focus {{ border: 1px solid {FOCUS}; }}
 QPushButton#GroupHead {{ background: transparent; border: none; text-align: left; padding: 6px 4px;
                          color: {TEXT}; font-weight: 600; }}
 QPushButton#GroupHead:hover {{ color: white; }}
@@ -1980,11 +1977,6 @@ class HabitsView(QWidget):
         col = QVBoxLayout(self.column)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(6)
-        self.add_box = QLineEdit()
-        self.add_box.setObjectName("AddHabit")
-        self.add_box.returnPressed.connect(self._add_from_box)
-        col.addWidget(self.add_box)
-        col.addSpacing(6)
         self.list = QVBoxLayout()
         self.list.setSpacing(6)
         col.addLayout(self.list)
@@ -1995,11 +1987,6 @@ class HabitsView(QWidget):
         outer.addWidget(self.scroll)
         self.rows: list[HabitRow] = []
         self.done_head: QPushButton | None = None
-
-    def _add_from_box(self):
-        text = self.add_box.text().strip()
-        if text and self.win.add_habit(text):
-            self.add_box.clear()
 
     def _toggle_done_group(self):
         self.done_open = not self.done_open
@@ -2012,7 +1999,7 @@ class HabitsView(QWidget):
         sb = self.scroll.verticalScrollBar()
         keep = sb.value()
         fw = QApplication.focusWidget()
-        if fw is not None and self.scroll.isAncestorOf(fw) and fw is not self.add_box:
+        if fw is not None and self.scroll.isAncestorOf(fw):
             self.scroll.setFocus(Qt.OtherFocusReason)
         while self.list.count():
             w = self.list.takeAt(0).widget()
@@ -2021,9 +2008,6 @@ class HabitsView(QWidget):
                 w.deleteLater()
         self.rows, self.done_head = [], None
         status = self.page[2:]
-        self.add_box.setVisible(status != "Completed")
-        self.add_box.setPlaceholderText("+   Add a habit you want to build" if status == "Active"
-                                        else "+   Add a habit to build later")
         habits = st.habits_by(status)
         widgets: list[QWidget] = []
         if status == "Active":
@@ -2042,8 +2026,8 @@ class HabitsView(QWidget):
         else:
             widgets += [self._row(h) for h in habits]
         if not habits:
-            msg = {"Active": "No habits yet.\nType one above and press Enter, or click “+ New habit”.",
-                   "Planned": "No future habits yet.\nAdd one above to start it later.",
+            msg = {"Active": "No habits yet.\nClick “+ New habit” to add one.",
+                   "Planned": "No future habits yet.\nClick “+ Plan habit” to add one for later.",
                    "Completed": "No completed habits yet. Keep going, one day at a time!"}[status]
             empty = label(msg, "Sub")
             empty.setAlignment(Qt.AlignCenter)
@@ -2182,7 +2166,7 @@ class MainWindow(QMainWindow):
         self.tiles_row = QHBoxLayout()
         self.tiles_row.setSpacing(12)
         self.tiles = {}
-        for key, cap in (("active", "In progress"), ("pages_week", "Pages read this week"),
+        for key, cap in (("active", "In progress"), ("pages_year", "Pages read this year"),
                          ("completed_year", "Completed this year")):
             tile = QFrame()
             tile.setObjectName("Tile")
@@ -2296,9 +2280,10 @@ class MainWindow(QMainWindow):
 
         stats = st.stats()
         self.tiles["active"][0].setText(str(stats["active"]))
-        self.tiles["pages_week"][0].setText(str(stats["pages_week"]))
-        self.tiles["pages_week"][1].setText(
-            f"Pages read this week  ·  {stats['pages_today']} today")
+        self.tiles["pages_year"][0].setText(f"{stats['pages_year']:,}")
+        self.tiles["pages_year"][1].setText(
+            f"Pages read in {stats['year']}  ·  {stats['pages_today']} today  ·  "
+            f"read on {plural(stats['days_read_year'], 'day')}")
         self.tiles["completed_year"][0].setText(str(stats["completed_year"]))
         self.tiles["completed_year"][1].setText(f"Completed in {stats['year']}")
 

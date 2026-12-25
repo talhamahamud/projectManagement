@@ -821,11 +821,15 @@ class Store:
         pages = [e for e in self.log if e.type == "Book" and e.unit != CHECKLIST_UNIT and e.change > 0]
         pages_week = sum(e.change for e in pages if e.timestamp[:10] >= week_start)
         pages_today = sum(e.change for e in pages if e.timestamp[:10] == d.isoformat())
+        pages_year = sum(e.change for e in pages if e.timestamp[:4] == year)
+        days_read_year = len({e.timestamp[:10] for e in pages if e.timestamp[:4] == year})
         return {
             "active": self.count("Active"),
             "planned": self.count("Planned"),
             "pages_week": pages_week,
             "pages_today": pages_today,
+            "pages_year": pages_year,
+            "days_read_year": days_read_year,     # days this year with at least one page read
             "completed_year": sum(1 for i in self.items
                                   if i.status == "Completed" and i.completed[:4] == year),
             "year": d.year,
